@@ -3,53 +3,57 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ask 23 minutes of video a question — answergate demo</title>
-<meta name="description" content="Live output from an open-source, fully-local answer gate over two real YouTube videos. Every quote is verbatim; every timestamp is clickable.">
-<link rel="canonical" href="https://KartikeySepta.github.io/answergate/demo/">
+<title>Search within YouTube videos: real verbatim, timestamped answers (demo) | clipcite</title>
+<meta name="description" content="Real clipcite output over two YouTube videos about MCP: verbatim quotes that play from their timestamp, and one question it declines to answer.">
+<link rel="canonical" href="https://kartikeysepta.github.io/clipcite/demo/">
 <meta property="og:type" content="website">
-<meta property="og:url" content="https://KartikeySepta.github.io/answergate/demo/">
-<meta property="og:title" content="Ask 23 minutes of video a question">
-<meta property="og:description" content="Real output from an open-source, fully-local answer gate. Every quote verbatim, every timestamp playable — including a question it refuses to answer.">
-<meta property="og:image" content="https://KartikeySepta.github.io/answergate/demo/social-card.png">
+<meta property="og:site_name" content="clipcite">
+<meta property="og:url" content="https://kartikeysepta.github.io/clipcite/demo/">
+<meta property="og:title" content="Ask 23 minutes of video a question: real clipcite output">
+<meta property="og:description" content="Ask a question across YouTube videos. Get verbatim, timestamped clips, or an honest no answer. Real output, every timestamp playable.">
+<meta property="og:image" content="https://kartikeysepta.github.io/clipcite/demo/social-card.png">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Ask 23 minutes of video a question">
-<meta name="twitter:description" content="An answer gate that returns the seconds that answer you — or nothing, when nothing does.">
-<meta name="twitter:image" content="https://KartikeySepta.github.io/answergate/demo/social-card.png">
+<meta name="twitter:title" content="Ask 23 minutes of video a question: real clipcite output">
+<meta name="twitter:description" content="Verbatim, timestamped clips that answer your question, or an honest no answer. Real output over two YouTube videos.">
+<meta name="twitter:image" content="https://kartikeysepta.github.io/clipcite/demo/social-card.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   :root{
     --ink:#171A1F; --paper:#F7F7F5; --rule:#DBDCD7; --dim:#6B7078;
-    --mark:#FFE24B; --alert:#B4472E;
+    --mark:#FFE24B; --alert:#A63F28;
+    /* same system as the guide: 17px x 1.25^n type, 4px spacing grid */
+    --t-1:.8rem; --t0:1rem; --t1:1.25rem; --t2:1.563rem; --t3:1.953rem; --t4:2.441rem;
+    --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s6:24px; --s8:32px; --s12:48px; --s16:64px;
     --sans:"IBM Plex Sans",system-ui,sans-serif;
     --mono:"IBM Plex Mono",ui-monospace,monospace;
   }
   *{box-sizing:border-box}
-  html{-webkit-text-size-adjust:100%}
+  html{-webkit-text-size-adjust:100%; font-size:106.25%}
+  ::selection{background:var(--mark); color:var(--ink)}
   body{
     margin:0; background:var(--paper); color:var(--ink);
-    font:400 17px/1.55 var(--sans);
-    padding:clamp(20px,5vw,64px) clamp(18px,5vw,40px) 80px;
+    font:400 var(--t0)/1.6 var(--sans);
+    padding:clamp(var(--s6),5vw,var(--s16)) clamp(var(--s4),5vw,var(--s12)) var(--s16);
   }
   main{max-width:60rem; margin:0 auto}
 
   /* ---- masthead ---------------------------------------------------------- */
-  .top{display:flex; flex-wrap:wrap; gap:.5rem 1.5rem; align-items:baseline;
-       padding-bottom:.9rem; border-bottom:2px solid var(--ink)}
-  .wordmark{font-weight:600; font-size:1.05rem; letter-spacing:-.01em}
+  .top{display:flex; flex-wrap:wrap; gap:var(--s2) var(--s6); align-items:baseline;
+       padding-bottom:var(--s4); border-bottom:2px solid var(--ink)}
+  .wordmark{font-weight:600; font-size:var(--t1); letter-spacing:-.01em}
   .corpus{font:400 .82rem/1 var(--mono); color:var(--dim); margin-left:auto}
-  .repo{font:500 .88rem/1 var(--sans); color:var(--ink); text-underline-offset:3px;
-        margin-left:1rem}
+  .repo{font:500 .88rem/1 var(--sans); color:var(--ink); text-underline-offset:3px}
 
   h1{
-    font-weight:600; letter-spacing:-.025em; margin:1.9rem 0 .5rem;
-    font-size:clamp(1.85rem,5.2vw,3.1rem); line-height:1.08; max-width:34ch;
+    font-weight:600; letter-spacing:-.025em; margin:var(--s8) 0 var(--s2);
+    font-size:clamp(var(--t3),5.2vw,var(--t4)); line-height:1.15; max-width:30ch; text-wrap:balance;
   }
-  .stand{margin:0 0 2.4rem; max-width:56ch; color:var(--dim); font-size:1.05rem}
+  .stand{margin:0 0 var(--s12); max-width:66ch; color:var(--dim); font-size:var(--t1); line-height:1.5}
 
   /* ---- question picker --------------------------------------------------- */
-  .qs{list-style:none; margin:0 0 2.6rem; padding:0; border-top:1px solid var(--rule)}
+  .qs{list-style:none; margin:0 0 var(--s12); padding:0; border-top:1px solid var(--rule)}
   .qs li{border-bottom:1px solid var(--rule)}
   .qs button{
     all:unset; box-sizing:border-box; display:block; width:100%; cursor:pointer;
@@ -73,7 +77,7 @@
   }
   .seg{position:absolute; top:0; bottom:0; border-right:2px solid var(--paper)}
   .seg::after{content:attr(data-who); position:absolute; left:.5rem; bottom:.4rem;
-    font:400 .72rem/1 var(--sans); color:var(--dim); white-space:nowrap;
+    font:400 .72rem/1 var(--sans); color:#565B63; white-space:nowrap;
     overflow:hidden; max-width:calc(100% - 1rem)}
   .hit{
     position:absolute; top:0; bottom:0; background:var(--mark);
@@ -86,12 +90,12 @@
   }
   .scale{display:flex; justify-content:space-between;
          font:400 .74rem/1 var(--mono); color:var(--dim); margin-top:.35rem}
-  .verdict{margin:1.1rem 0 1.6rem; font-size:1.18rem}
+  .verdict{margin:var(--s4) 0 var(--s6); font-size:var(--t1)}
   .verdict b{font-weight:600}
 
   /* ---- clip list --------------------------------------------------------- */
   .clips{list-style:none; margin:0; padding:0}
-  .clip{border-top:1px solid var(--rule); padding:1.15rem 0}
+  .clip{border-top:1px solid var(--rule); padding:var(--s4) 0}
   .clip:last-child{border-bottom:1px solid var(--rule)}
   .meta{display:flex; flex-wrap:wrap; gap:.3rem .8rem; align-items:baseline}
   .n{font:500 .8rem/1 var(--mono); color:var(--dim); min-width:1.6rem}
@@ -99,7 +103,7 @@
   .tc{font:400 .84rem/1 var(--mono); color:var(--dim); margin-left:auto;
       font-variant-numeric:tabular-nums}
   blockquote{
-    margin:.6rem 0 .75rem 2.4rem; max-width:52ch; font-size:1.06rem; line-height:1.5;
+    margin:var(--s2) 0 var(--s3) 2.4rem; max-width:62ch; font-size:var(--t0); line-height:1.6;
   }
   blockquote span{background:var(--mark); padding:.1em .12em; box-decoration-break:clone;
                   -webkit-box-decoration-break:clone}
@@ -126,7 +130,7 @@
   .frame iframe{position:absolute; inset:0; width:100%; height:100%; border:0}
   .playing{font:400 .8rem/1.5 var(--mono); color:var(--dim); margin:.5rem 0 0}
 
-  footer{margin-top:3.5rem; padding-top:1.1rem; border-top:1px solid var(--rule);
+  footer{margin-top:var(--s16); padding-top:var(--s4); border-top:1px solid var(--rule);
          color:var(--dim); font-size:.9rem; max-width:60ch}
   footer a{color:var(--ink)}
   footer p{margin:0 0 .6rem}
@@ -135,10 +139,10 @@
 <body>
 <main>
   <div class="top">
-    <span class="wordmark">answergate</span>
+    <span class="wordmark">clipcite</span>
     <span class="corpus" id="corpus"></span>
     <a class="repo" href="../">Guide</a>
-    <a class="repo" href="https://github.com/KartikeySepta/answergate">Source on GitHub</a>
+    <a class="repo" href="https://github.com/KartikeySepta/clipcite">Source on GitHub</a>
   </div>
 
   <h1>Ask 23 minutes of video a question.</h1>
@@ -166,16 +170,17 @@
 
   <footer>
     <p id="prov"></p>
-    <p><a href="https://github.com/KartikeySepta/answergate">Run this on your own videos</a> — MIT licensed, and it works fully offline on a local model.</p>
+    <p><a href="https://github.com/KartikeySepta/clipcite">Run this on your own videos</a>. MIT licensed, and it can run fully local with Ollama and local Whisper.</p>
     <p>
-      A <span style="background:var(--mark)">highlighted</span> span is text the gate
-      copied word for word from the transcript; if it could not copy one, the clip was
-      dropped rather than shown. <span class="tc" style="margin:0">~</span> marks a
-      timestamp estimated from word position, so links start about three seconds early.
+      A <span style="background:var(--mark); color:var(--ink)">highlighted</span> span is a
+      sentence the program copied out of the transcript. The gate only points at it by
+      number; if the number is invalid, the passage is downgraded and no clip is shown.
+      Every timestamp is currently estimated from word position (marked
+      <span class="tc" style="margin:0">~</span>), so links start about three seconds early.
     </p>
     <p>
       Quotes are short and attributed, and each link sends you to the creator's video.
-      Something here that shouldn't be? <a href="https://github.com/KartikeySepta/answergate/issues">Open an issue</a>.
+      Something here that shouldn't be? <a href="https://github.com/KartikeySepta/clipcite/issues">Open an issue</a>.
     </p>
   </footer>
 </main>
@@ -185,12 +190,12 @@
 <script src="data/data.js"></script>
 <script>
 const $ = id => document.getElementById(id);
-const D = window.ANSWERGATE_DATA;
+const D = window.CLIPCITE_DATA;
 
 if (!D) {
   // An empty screen should say what to do, not leave someone guessing.
   document.querySelector("main").innerHTML =
-    `<div class="top"><span class="wordmark">answergate</span></div>
+    `<div class="top"><span class="wordmark">clipcite</span></div>
      <h1>No demo data yet.</h1>
      <p class="stand">Generate it from a processed workspace:
        <code>python3 scripts/build_demo_data.py &lt;workspace&gt;</code>.

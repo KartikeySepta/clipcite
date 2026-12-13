@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://kartikeysepta.github.io/clipcite/sitemap.xml

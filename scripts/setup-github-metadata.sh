@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Set the GitHub repo description and topics.
+# Set the GitHub repo description, homepage and topics.
 #
-# These two fields are the whole of GitHub's discovery surface: the description becomes the
-# page's <title> and Google's meta description, and topics power GitHub's topic pages. A repo
-# with neither is effectively unlisted — it can only be found by people who already know it
-# exists.
+# These fields are most of GitHub's discovery surface: the description becomes the repo
+# page's <title> and Google's snippet, and topics put the repo on GitHub's topic pages. A
+# repo with neither can only be found by people who already know it exists.
 #
 # Requires the gh CLI:  brew install gh && gh auth login
 #
 #   ./scripts/setup-github-metadata.sh
 #
-# Re-runnable. Both fields are freely editable afterwards, so nothing here is one-way.
+# Run it after `gh repo rename clipcite` (see LAUNCH.md). Re-runnable: it sets the
+# description and homepage, and replaces the full topic list, so a second run changes
+# nothing.
 
 set -euo pipefail
 
@@ -19,54 +20,68 @@ command -v gh >/dev/null 2>&1 || {
   exit 1
 }
 
-DESCRIPTION="Open-source, fully-local NotebookLM alternative for YouTube. Ask a question across many videos, get the exact timestamped clips that answer it — conflicts flagged, padding skipped. Reads videos NotebookLM can't (no captions needed). Runs on Ollama: no API key, no source limits."
+DESCRIPTION="Open-source, local NotebookLM alternative for YouTube research. Ask a question across many videos and get timestamped clips with verbatim quotes, conflicts flagged, or no answer when none exists. Transcribes videos without captions (Whisper). Hybrid search + reranking, Ollama or Gemini. CLI, REST API and MCP server."
 
-# Ordered most-searched first. GitHub allows 20; these are the terms people actually type.
+HOMEPAGE="https://kartikeysepta.github.io/clipcite/"
+
+# GitHub allows 20. The first few are phrases people search for; the rest place the repo on
+# the topic pages for what it is built from and who it is for.
 TOPICS=(
   notebooklm-alternative
-  youtube
-  rag
-  ollama
-  local-llm
-  self-hosted
-  privacy
-  llm
-  whisper
-  transcription
-  semantic-search
   video-search
-  timestamps
+  youtube-transcript
+  notebooklm
+  hallucination
   citations
-  hallucination-detection
-  gemini
-  qdrant
-  fastapi
-  python
-  cli
+  question-answering
+  hybrid-search
+  semantic-search
+  retrieval-augmented-generation
+  local-llm
+  whisper
+  youtube
+  ollama
+  local-first
+  mcp-server
+  self-hosted
+  rag
+  mcp
+  claude-code
 )
 
-echo "Setting description (${#DESCRIPTION} chars)..."
-gh repo edit --description "$DESCRIPTION"
+if (( ${#DESCRIPTION} > 350 )); then
+  echo "Description is ${#DESCRIPTION} chars; GitHub's limit is 350." >&2
+  exit 1
+fi
+if (( ${#TOPICS[@]} > 20 )); then
+  echo "${#TOPICS[@]} topics; GitHub's limit is 20." >&2
+  exit 1
+fi
 
-echo "Setting ${#TOPICS[@]} topics..."
-gh repo edit $(printf -- '--add-topic %s ' "${TOPICS[@]}")
+echo "Setting description (${#DESCRIPTION} chars) and homepage..."
+gh repo edit --description "$DESCRIPTION" --homepage "$HOMEPAGE"
+
+# PUT /topics replaces the whole list, so topics from earlier runs (gemini, qdrant, fastapi,
+# python, cli, privacy, timestamps, ...) are dropped in the same call.
+echo "Replacing topics with these ${#TOPICS[@]}..."
+args=()
+for t in "${TOPICS[@]}"; do args+=(-f "names[]=$t"); done
+gh api --method PUT "repos/{owner}/{repo}/topics" "${args[@]}" --silent
 
 echo
 echo "Done. Verify:"
-echo "  gh repo view --json description,repositoryTopics"
+echo "  gh repo view --json name,description,homepageUrl,repositoryTopics"
 echo
-echo "Next, the rename. Every link in the README and demo already points at"
-echo "the new name, so they stay broken until you run this:"
+echo "If the repo is not called clipcite yet, rename it first and run this again:"
 echo
-echo "    gh repo rename answergate"
+echo "    gh repo rename clipcite"
 echo
-echo "GitHub keeps redirects from the old URL, so nothing you have already"
-echo "shared will break."
+echo "GitHub keeps redirects from the old URL, so links you have already shared"
+echo "keep working."
 echo
-echo "Then two things gh cannot do — set them in the web UI:"
+echo "Two things gh cannot do. Set them in the web UI:"
 echo "  1. Social preview: Settings -> General -> Social preview."
-echo "     Upload docs/demo/social-card.png (already rendered, 1280x640)."
-echo "     Without it, shares show a generic avatar card and lose most of"
-echo "     their click-through."
+echo "     Re-render docs/demo/social-card.png from scripts/social-card.html"
+echo "     first (LAUNCH.md has the command), then upload it (1280x640)."
 echo "  2. Pages: Settings -> Pages -> deploy from branch main, folder /docs."
-echo "     That publishes the demo the README links to."
+echo "     That publishes the guide and the demo the README links to."
