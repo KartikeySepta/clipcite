@@ -23,6 +23,8 @@ export function useDeleteWorkspace() {
     mutationFn: (id: string) => deleteWorkspace(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+      // Deleting a workspace also removes its jobs.
+      queryClient.invalidateQueries({ queryKey: ['jobs'] });
     },
   });
 }

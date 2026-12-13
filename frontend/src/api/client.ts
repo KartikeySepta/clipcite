@@ -31,7 +31,11 @@ export async function apiFetch<T>(
   const { body, headers: customHeaders, ...rest } = options;
 
   const headers = new Headers(customHeaders);
-  headers.set("Content-Type", "application/json");
+  // FormData sets its own multipart Content-Type (with the boundary).
+  const isForm = body instanceof FormData;
+  if (body !== undefined && !isForm) {
+    headers.set("Content-Type", "application/json");
+  }
 
   const apiKey = getApiKey();
   if (apiKey) {
@@ -41,7 +45,7 @@ export async function apiFetch<T>(
   const fetchOptions: RequestInit = {
     ...rest,
     headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
+    body: body === undefined || isForm ? body : JSON.stringify(body),
   };
 
   const response = await fetch(`${baseUrl}${path}`, fetchOptions);
@@ -55,7 +59,7 @@ export async function apiFetch<T>(
     }
     const message =
       typeof detail === "object" && detail !== null && "detail" in detail
-        ? String((detail as { detail: unknown }).detail)
+        ? formatDetail((detail as { detail: unknown }).detail)
         : `Request failed with status ${response.status}`;
     throw new ApiError(response.status, message, detail);
   }
@@ -67,4 +71,16 @@ export async function apiFetch<T>(
   }
 
   return data as T;
+}
+
+// FastAPI validation errors (422) carry a list of {loc, msg}; turn it into
+// "workspace_id: String should have at most 64 characters".
+function formatDetail(detail: unknown): string {
+  if (!Array.isArray(detail)) return String(detail);
+  return detail
+    .map((d: { loc?: unknown[]; msg?: string }) => {
+      const field = (d.loc ?? []).filter((p) => p !== "body").join(".");
+      return field ? `${field}: ${d.msg}` : String(d.msg ?? JSON.stringify(d));
+    })
+    .join("; ");
 }

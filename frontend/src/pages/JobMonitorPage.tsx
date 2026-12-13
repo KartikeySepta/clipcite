@@ -77,6 +77,7 @@ export function JobMonitorPage() {
   if (!job) return null;
 
   const isLive = job.status === "running" || job.status === "queued";
+  const retryUrl = job.params.url; // text/doc jobs have none: their text is not kept
   const elapsed = job.started_at
     ? (job.finished_at ?? now / 1000) - job.started_at
     : 0;
@@ -84,9 +85,9 @@ export function JobMonitorPage() {
   return (
     <div>
       <PageHeader
-        eyebrow={`step 02 · ${job.params.engine}`}
+        eyebrow={`step 02 · ${job.params.engine ?? "text"}`}
         title={job.params.workspace_id}
-        description={job.params.url}
+        description={job.params.url ?? job.params.title}
         actions={
           isLive ? (
             <button
@@ -94,7 +95,8 @@ export function JobMonitorPage() {
               disabled={cancelJob.isPending}
               onClick={() =>
                 cancelJob.mutate(job.job_id, {
-                  onSuccess: () => toast.success("Cancelling after the current step"),
+                  onSuccess: (d) =>
+                    toast.success(d.status === "cancelled" ? "Job cancelled" : "Cancelling after the current step"),
                   onError: (e) => toast.error(e.message),
                 })
               }
@@ -173,14 +175,14 @@ export function JobMonitorPage() {
             This job stopped when the server restarted — it was not a failure of
             the video.
           </p>
-          <button
+          {retryUrl && <button
             disabled={retry.isPending}
             onClick={() =>
               retry.mutate(
                 {
-                  url: job.params.url,
+                  url: retryUrl,
                   workspaceId: job.params.workspace_id,
-                  engine: job.params.engine as "cloud" | "local",
+                  engine: job.params.engine,
                 },
                 {
                   onSuccess: (d) => navigate(`/jobs/${d.job_id}`),
@@ -192,7 +194,7 @@ export function JobMonitorPage() {
           >
             <RotateCw className="h-3 w-3" />
             {retry.isPending ? "Requeueing…" : "Run it again"}
-          </button>
+          </button>}
         </Callout>
       )}
 

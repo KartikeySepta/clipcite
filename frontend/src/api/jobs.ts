@@ -50,3 +50,28 @@ export async function listJobs(status?: string): Promise<JobList> {
 export async function cancelJob(jobId: string): Promise<{ status: string; job_id: string }> {
   return apiFetch(`/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
 }
+
+export async function addText(
+  text: string,
+  workspaceId: string,
+  title?: string,
+  sourceName?: string
+): Promise<AddVideoResponse> {
+  return apiFetch(
+    "/add-text",
+    { method: "POST", body: { text, workspace_id: workspaceId, title, source_name: sourceName } },
+    AddVideoResponseSchema
+  );
+}
+
+export async function uploadDoc(
+  file: File,
+  workspaceId: string,
+  title?: string
+): Promise<AddVideoResponse> {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("workspace_id", workspaceId);
+  if (title) formData.append("title", title);
+  return apiFetch("/upload-doc", { method: "POST", body: formData }, AddVideoResponseSchema);
+}

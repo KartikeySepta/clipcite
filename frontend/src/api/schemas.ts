@@ -43,10 +43,12 @@ export const JobResultSchema = z.object({
 export const JobDetailSchema = z.object({
   job_id: z.string(),
   kind: z.string(),
+  // Video jobs carry url + engine; text/doc jobs carry title instead.
   params: z.object({
-    url: z.string(),
     workspace_id: z.string(),
-    engine: z.string(),
+    url: z.string().optional(),
+    engine: z.string().optional(),
+    title: z.string().optional(),
   }),
   status: JobStatusEnum,
   steps: z.array(z.string()),

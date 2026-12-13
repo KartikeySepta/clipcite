@@ -41,7 +41,7 @@ export function ProcessingPage() {
     );
   }
 
-  if (error || !job) {
+  if (!job) {
     return (
       <div className="mx-auto max-w-lg text-center py-20">
         <XCircle className="mx-auto h-10 w-10 text-destructive/60" />
@@ -61,7 +61,7 @@ export function ProcessingPage() {
   }
 
   const isDone = job.status === "done";
-  const isFailed = job.status === "failed";
+  const isFailed = job.status === "failed" || job.status === "interrupted";
   const isRunning = job.status === "running" || job.status === "queued";
 
   const elapsed = job.duration_seconds
@@ -90,7 +90,7 @@ export function ProcessingPage() {
               {job.params.workspace_id}
             </h1>
             <p className="mt-0.5 text-xs font-mono text-muted-foreground truncate max-w-md">
-              {job.params.url}
+              {job.params.url ?? job.params.title}
             </p>
           </div>
         </div>
@@ -203,7 +203,9 @@ export function ProcessingPage() {
         <div className="mt-6 rounded-xl border border-destructive/30 bg-destructive/5 p-6">
           <div className="flex items-center gap-2">
             <XCircle className="h-5 w-5 text-destructive" />
-            <h2 className="text-sm font-medium text-foreground">Processing failed</h2>
+            <h2 className="text-sm font-medium text-foreground">
+              {job.status === "interrupted" ? "Processing interrupted" : "Processing failed"}
+            </h2>
           </div>
           {job.error && (
             <pre className="mt-3 max-h-40 overflow-auto rounded-lg bg-secondary p-3 font-mono text-xs text-destructive">
@@ -219,7 +221,9 @@ export function ProcessingPage() {
           <button
             onClick={() =>
               cancelJob.mutate(job.job_id, {
-                onSuccess: () => toast.success("Job cancelled"),
+                // A running job may still finish its current step; polling shows the outcome.
+                onSuccess: (d) =>
+                  toast.success(d.status === "cancelled" ? "Job cancelled" : "Stopping after the current step…"),
                 onError: (e) => toast.error(e.message),
               })
             }

@@ -4,17 +4,19 @@ import { toast } from "sonner";
 import {
   ArrowRight,
   Cloud,
+  FileText,
   HardDrive,
   Link2,
   List,
   Loader2,
+  Upload,
   Video,
 } from "lucide-react";
-import { useAddVideo, useAddBatch } from "@/hooks/useJobs";
+import { useAddVideo, useAddBatch, useAddText, useUploadDoc } from "@/hooks/useJobs";
 import { useWorkspaces } from "@/hooks/useWorkspaces";
 import { cn } from "@/lib/utils";
 
-type Mode = "single" | "batch";
+type Mode = "single" | "batch" | "text";
 type Engine = "cloud" | "local";
 
 export function NewResearchPage() {
@@ -24,13 +26,22 @@ export function NewResearchPage() {
   const [url, setUrl] = useState("");
   const [batchUrls, setBatchUrls] = useState("");
   const [workspaceId, setWorkspaceId] = useState("");
+  const [textContent, setTextContent] = useState("");
+  const [textTitle, setTextTitle] = useState("");
+  const [docFile, setDocFile] = useState<File | null>(null);
+  const [showWsDropdown, setShowWsDropdown] = useState(false);
 
   const { data: workspacesData } = useWorkspaces();
   const addVideo = useAddVideo();
   const addBatch = useAddBatch();
-  const isPending = addVideo.isPending || addBatch.isPending;
+  const addTextMutation = useAddText();
+  const uploadDocMutation = useUploadDoc();
+  const isPending = addVideo.isPending || addBatch.isPending || addTextMutation.isPending || uploadDocMutation.isPending;
 
   const workspaces = workspacesData?.workspaces ?? [];
+  const filteredWorkspaces = workspaces.filter(
+    (w) => !workspaceId || w.id.toLowerCase().includes(workspaceId.toLowerCase())
+  );
   const urlCount = batchUrls.split("\n").filter((u) => u.trim()).length;
   const existing = workspaces.find((w) => w.id === workspaceId.trim());
 
@@ -49,7 +60,7 @@ export function NewResearchPage() {
           onError: (err) => toast.error(err.message || "Could not queue the video"),
         }
       );
-    } else {
+    } else if (mode === "batch") {
       const urls = batchUrls
         .split("\n")
         .map((u) => u.trim())
@@ -62,6 +73,26 @@ export function NewResearchPage() {
           onError: (err) => toast.error(err.message || "Could not queue the batch"),
         }
       );
+    } else if (mode === "text") {
+      if (docFile) {
+        uploadDocMutation.mutate(
+          { file: docFile, workspaceId: ws, title: textTitle.trim() || undefined },
+          {
+            onSuccess: (d) => navigate(`/processing/${d.job_id}`),
+            onError: (err) => toast.error(err.message || "Could not upload document"),
+          }
+        );
+      } else {
+        const t = textContent.trim();
+        if (!t || t.length < 10) return toast.error("Enter at least 10 characters of text");
+        addTextMutation.mutate(
+          { text: t, workspaceId: ws, title: textTitle.trim() || undefined },
+          {
+            onSuccess: (d) => navigate(`/processing/${d.job_id}`),
+            onError: (err) => toast.error(err.message || "Could not process text"),
+          }
+        );
+      }
     }
   }
 
@@ -95,9 +126,15 @@ export function NewResearchPage() {
               icon={List}
               label="Multiple URLs"
             />
+            <ModeButton
+              active={mode === "text"}
+              onClick={() => setMode("text")}
+              icon={FileText}
+              label="Text / Doc"
+            />
           </div>
 
-          {/* URL input */}
+          {/* Input area */}
           <div className="mt-4">
             {mode === "single" ? (
               <div>
@@ -113,7 +150,7 @@ export function NewResearchPage() {
                   Supports youtube.com/watch, youtu.be, and /shorts links.
                 </p>
               </div>
-            ) : (
+            ) : mode === "batch" ? (
               <div>
                 <textarea
                   autoFocus
@@ -132,6 +169,60 @@ export function NewResearchPage() {
                   )}
                 </p>
               </div>
+            ) : (
+              <div className="space-y-4">
+                <div>
+                  <label className="text-xs font-medium text-muted-foreground">Title (optional)</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Research Notes, Meeting Transcript"
+                    value={textTitle}
+                    onChange={(e) => setTextTitle(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-ring"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-muted-foreground">Paste your text</label>
+                  <textarea
+                    rows={8}
+                    placeholder="Paste your text content here — articles, notes, transcripts, research material…"
+                    value={textContent}
+                    onChange={(e) => setTextContent(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-input bg-background px-3 py-2.5 text-sm leading-relaxed text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-ring"
+                  />
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {textContent.length > 0 && <span className="font-medium text-foreground">{textContent.length.toLocaleString()} chars</span>}
+                  </p>
+                </div>
+                <div className="relative">
+                  <label className="text-xs font-medium text-muted-foreground">Or upload a file</label>
+                  <div className="mt-1 flex items-center gap-3">
+                    <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-border px-4 py-2.5 text-sm text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground">
+                      <Upload className="h-4 w-4" />
+                      {docFile ? docFile.name : "Choose .txt, .md, or .pdf"}
+                      <input
+                        type="file"
+                        accept=".txt,.md,.pdf"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (f) setDocFile(f);
+                          e.target.value = ""; // so picking the same file again still fires
+                        }}
+                      />
+                    </label>
+                    {docFile && (
+                      <button
+                        type="button"
+                        onClick={() => setDocFile(null)}
+                        className="text-xs text-muted-foreground hover:text-foreground"
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
             )}
           </div>
         </div>
@@ -142,22 +233,42 @@ export function NewResearchPage() {
             Research workspace
           </label>
           <p className="mt-1 text-xs text-muted-foreground">
-            Create a new workspace or add to an existing one for cross-video analysis.
+            Select an existing workspace or type a new name.
           </p>
-          <input
-            id="ws"
-            type="text"
-            list="ws-suggestions"
-            placeholder="e.g. ai-agents-2024"
-            value={workspaceId}
-            onChange={(e) => setWorkspaceId(e.target.value)}
-            className="mt-3 w-full rounded-lg border border-input bg-background px-3 py-2.5 font-mono text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-ring"
-          />
-          <datalist id="ws-suggestions">
-            {workspaces.map((w) => (
-              <option key={w.id} value={w.id} />
-            ))}
-          </datalist>
+          <div className="relative mt-3">
+            <input
+              id="ws"
+              type="text"
+              placeholder="e.g. ai-agents-2024"
+              value={workspaceId}
+              onChange={(e) => setWorkspaceId(e.target.value)}
+              onFocus={() => setShowWsDropdown(true)}
+              onBlur={() => setTimeout(() => setShowWsDropdown(false), 150)}
+              autoComplete="off"
+              className="w-full rounded-lg border border-input bg-background px-3 py-2.5 font-mono text-sm text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-ring"
+            />
+            {showWsDropdown && filteredWorkspaces.length > 0 && (
+              <div className="absolute z-10 mt-1 max-h-48 w-full overflow-y-auto rounded-lg border border-border bg-card shadow-lg">
+                {filteredWorkspaces.map((w) => (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setWorkspaceId(w.id);
+                      setShowWsDropdown(false);
+                    }}
+                    className="flex w-full items-center justify-between px-3 py-2 text-left text-sm transition-colors hover:bg-secondary"
+                  >
+                    <span className="font-mono text-foreground">{w.id}</span>
+                    <span className="text-xs text-muted-foreground">
+                      {w.videos} video{w.videos !== 1 ? "s" : ""} · {w.claims} claims
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
           {/* Existing workspace hint */}
           {existing && (
@@ -168,22 +279,6 @@ export function NewResearchPage() {
                 {existing.videos} source{existing.videos !== 1 ? "s" : ""}, {existing.claims} claims.
                 New material will be compared with existing sources.
               </p>
-            </div>
-          )}
-
-          {/* Quick workspace chips */}
-          {workspaces.length > 0 && !workspaceId && (
-            <div className="mt-3 flex flex-wrap gap-1.5">
-              {workspaces.slice(0, 8).map((w) => (
-                <button
-                  key={w.id}
-                  type="button"
-                  onClick={() => setWorkspaceId(w.id)}
-                  className="rounded-md border border-border px-2.5 py-1 font-mono text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
-                >
-                  {w.id}
-                </button>
-              ))}
             </div>
           )}
         </div>
@@ -215,15 +310,10 @@ export function NewResearchPage() {
         <div className="rounded-xl border border-dashed border-border bg-secondary/30 p-4">
           <p className="text-xs font-medium text-muted-foreground">Pipeline steps</p>
           <div className="mt-2 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-            {[
-              "Download",
-              "Transcribe",
-              "Chunk & Index",
-              "Extract Claims",
-              "Cluster",
-              "Synthesize",
-              "Generate Report",
-            ].map((step, i, arr) => (
+            {(mode === "text"
+              ? ["Chunk & Index", "Extract Claims", "Cluster", "Synthesize", "Generate Report"]
+              : ["Download", "Transcribe", "Chunk & Index", "Extract Claims", "Cluster", "Synthesize", "Generate Report"]
+            ).map((step, i, arr) => (
               <span key={step} className="flex items-center gap-1">
                 <span className="rounded bg-secondary px-1.5 py-0.5">{step}</span>
                 {i < arr.length - 1 && (
@@ -256,9 +346,11 @@ export function NewResearchPage() {
             ) : (
               <>
                 <Video className="h-4 w-4" />
-                {mode === "single"
-                  ? "Start research"
-                  : `Process ${urlCount || ""} sources`.trim()}
+                {mode === "text"
+                  ? docFile ? "Upload & analyze" : "Analyze text"
+                  : mode === "single"
+                    ? "Start research"
+                    : `Process ${urlCount || ""} sources`.trim()}
               </>
             )}
           </button>

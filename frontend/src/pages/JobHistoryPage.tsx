@@ -82,7 +82,7 @@ export function JobHistoryPage() {
                     <JobStatusBadge status={job.status} />
                   </div>
                   <p className="mt-1 truncate text-[11px] text-muted-foreground/60">
-                    {job.params.url}
+                    {job.params.url ?? job.params.title}
                   </p>
                 </div>
 

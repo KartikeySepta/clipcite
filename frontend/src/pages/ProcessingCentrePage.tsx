@@ -130,7 +130,7 @@ function JobRow({
           <StatusBadge status={job.status} />
         </div>
         <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-          {job.params.url}
+          {job.params.url ?? job.params.title}
         </p>
         <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
           {job.current_step && isActive && (
