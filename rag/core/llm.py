@@ -58,8 +58,12 @@ OPENAI_COMPATIBLE = {
 }
 
 
-class _RateLimit(Exception):
-    """Raised when a provider signals a rate limit (429) — triggers fallback."""
+class _Transient(Exception):
+    """Worth retrying: rate limit (429), server error (5xx), timeout, dropped connection.
+
+    Anything else (bad key, unknown model, Ollama not running) fails the same way on every
+    attempt, so it is never retried.
+    """
 
 
 def _looks_rate_limited(msg: str, status=None) -> bool:
@@ -78,18 +82,24 @@ def _has_key(provider: str) -> bool:
     return False
 
 
-# ─── PER-PROVIDER SINGLE-ATTEMPT CALLERS (raise _RateLimit on 429) ───────────────
+# ─── PER-PROVIDER SINGLE-ATTEMPT CALLERS (raise _Transient when a retry may help) ──
 
-def _gemini_once(prompt: str, model: str) -> str:
+def _gemini_once(prompt: str, model: str, expect_json: bool = False) -> str:
+    import httpx
     from google import genai
     from google.genai import errors
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    # Gemini's JSON mode: the cloud counterpart of Ollama's `format` (see _ollama_once).
+    config = {"response_mime_type": "application/json"} if expect_json else None
     try:
-        return client.models.generate_content(model=model, contents=prompt).text
+        return client.models.generate_content(model=model, contents=prompt, config=config).text
     except errors.APIError as e:
-        if _looks_rate_limited(str(e), getattr(e, "code", None)):
-            raise _RateLimit(str(e))
+        code = getattr(e, "code", None)
+        if _looks_rate_limited(str(e), code) or (isinstance(code, int) and code >= 500):
+            raise _Transient(str(e))
         raise
+    except (httpx.TimeoutException, httpx.NetworkError, TimeoutError, ConnectionError) as e:
+        raise _Transient(f"gemini: {e!r}")
 
 
 def _openai_compatible_once(prompt: str, url: str, api_key: str, model: str) -> str:
@@ -108,9 +118,11 @@ def _openai_compatible_once(prompt: str, url: str, api_key: str, model: str) -> 
             return data["choices"][0]["message"]["content"]
     except urllib.error.HTTPError as e:
         msg = e.read().decode(errors="ignore")
-        if _looks_rate_limited(msg, e.code):
-            raise _RateLimit(msg)
+        if _looks_rate_limited(msg, e.code) or e.code >= 500:
+            raise _Transient(f"{url} HTTP {e.code}: {msg[:200]}")
         raise RuntimeError(f"{url} HTTP {e.code}: {msg[:200]}")
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        raise _Transient(f"{url}: {e}")
 
 
 def _ollama_once(prompt: str, model: str, expect_json: bool = False) -> str:
@@ -129,14 +141,24 @@ def _ollama_once(prompt: str, model: str, expect_json: bool = False) -> str:
     try:
         with urllib.request.urlopen(req, timeout=180) as resp:
             return _json.loads(resp.read().decode("utf-8")).get("response", "")
+    except urllib.error.HTTPError as e:
+        msg = f"Ollama HTTP {e.code}: {e.read().decode(errors='ignore')[:200]}"
+        if e.code >= 500:
+            raise _Transient(msg)
+        raise RuntimeError(f"{msg}. Is the model pulled? Run: ollama pull {model}")
     except urllib.error.URLError as e:
+        if isinstance(e.reason, (TimeoutError, ConnectionResetError)):
+            raise _Transient(f"Ollama: {e}")
         raise RuntimeError(f"Ollama not reachable ({e}). Run: ollama serve && ollama pull {model}")
+    except (TimeoutError, ConnectionResetError) as e:
+        raise _Transient(f"Ollama: {e!r}")
 
 
 def _call_provider(provider: str, prompt: str, model: str | None = None,
                    expect_json: bool = False) -> str:
     if provider == "gemini":
-        return _gemini_once(prompt, model or os.environ.get("GEMINI_MODEL") or DEFAULT_MODELS["gemini"])
+        return _gemini_once(prompt, model or os.environ.get("GEMINI_MODEL") or DEFAULT_MODELS["gemini"],
+                            expect_json=expect_json)
     if provider in OPENAI_COMPATIBLE:
         key = (os.environ.get("XAI_API_KEY") or os.environ.get("GROK_API_KEY")) if provider == "grok" \
             else os.environ.get("MISTRAL_API_KEY")
@@ -184,32 +206,49 @@ def generate_content(prompt: str, task: str | None = None, model: str | None = N
 
     backend = _task_backend(task)
     chain = _resolve_chain(backend)
+    unknown = [p for p in chain if p not in DEFAULT_MODELS]
+    if unknown:
+        raise ValueError(f"unknown LLM backend {', '.join(unknown)!r} in {backend!r} "
+                         f"(LLM_BACKEND or {(task or 'TASK').upper()}_BACKEND). "
+                         f"Use one of: {', '.join(DEFAULT_MODELS)}, auto")
     # A per-task/explicit model only applies when the task points at ONE provider (models are
     # provider-specific; in a chain each provider uses its own default/env model).
     per_call_model = model or (os.environ.get(f"{task.upper()}_MODEL") if task else None)
     per_call_model = per_call_model if len(chain) == 1 else None
+    keyless = [p for p in chain if not _has_key(p)]
+    chain = [p for p in chain if _has_key(p)]
+    if not chain:
+        names = {"gemini": "GEMINI_API_KEY", "mistral": "MISTRAL_API_KEY", "grok": "XAI_API_KEY"}
+        raise RuntimeError(f"LLM backend {backend!r} has no API key: set "
+                           f"{' or '.join(names[p] for p in keyless)} in .env, "
+                           f"or use LLM_BACKEND=ollama for a local model")
 
     delay = BASE_DELAY
     last_err = None
     for attempt in range(MAX_RETRIES):
+        retryable = []
         for provider in chain:
-            if provider in ("gemini", "mistral", "grok") and not _has_key(provider):
-                continue
             try:
                 return _call_provider(provider, prompt, per_call_model,
                                       expect_json=expect_json)
-            except _RateLimit as e:
+            except _Transient as e:
                 last_err = e
-                print(f"[llm:{task or 'default'}] {provider} rate-limited → next provider", file=sys.stderr)
+                retryable.append(provider)
+                print(f"[llm:{task or 'default'}] {provider} transient failure ({str(e)[:80]}) "
+                      f"→ next provider", file=sys.stderr)
             except Exception as e:
                 last_err = e
-                print(f"[llm:{task or 'default'}] {provider} failed ({str(e)[:80]}) → next provider", file=sys.stderr)
+                print(f"[llm:{task or 'default'}] {provider} failed ({str(e)[:80]}); "
+                      f"not retrying it", file=sys.stderr)
 
-        # Whole chain failed this pass → back off, then retry the chain.
+        # Only transient failures earn another pass, and there is no wait after the last one.
+        chain = retryable
+        if not chain or attempt == MAX_RETRIES - 1:
+            break
         wait = min(delay, MAX_DELAY) + random.uniform(0, 1.0)
-        print(f"[llm:{task or 'default'}] all providers exhausted; backing off {wait:.1f}s "
+        print(f"[llm:{task or 'default'}] all providers failed; backing off {wait:.1f}s "
               f"(pass {attempt + 1}/{MAX_RETRIES})", file=sys.stderr)
         time.sleep(wait)
         delay = min(delay * 2, MAX_DELAY)
 
-    raise RuntimeError(f"generate_content: all providers failed. Last error: {last_err}")
+    raise RuntimeError(f"generate_content: all providers failed. Last error: {last_err}") from last_err

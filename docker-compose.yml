@@ -16,7 +16,9 @@
         - MISTRAL_API_KEY=${MISTRAL_API_KEY:-}
         - XAI_API_KEY=${XAI_API_KEY:-}
         - LLM_BACKEND=${LLM_BACKEND:-auto}
-        - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-*}
+        # Default is the Vite dev server. Set your frontend's real origin in .env;
+        # never "*", which lets any website call this API from a visitor's browser.
+        - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-http://localhost:5173}
       volumes:
         - ./data:/app/data
 

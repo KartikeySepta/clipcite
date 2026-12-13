@@ -28,7 +28,7 @@ def req(method, rid=1, **params):
 def test_initialize_returns_protocol_and_server_info():
     r = handle(req("initialize"))
     assert r["result"]["protocolVersion"] == PROTOCOL_VERSION
-    assert r["result"]["serverInfo"]["name"] == "answergate"
+    assert r["result"]["serverInfo"]["name"] == "clipcite"
     assert "tools" in r["result"]["capabilities"]
 
 
@@ -79,7 +79,7 @@ def test_tool_failure_returns_readable_output_not_a_dead_call():
     r = handle(req("tools/call", name="search_clips",
                    arguments={"workspace": "../etc/passwd", "question": "x"}))
     assert r["result"]["isError"] is True
-    assert "answergate failed" in r["result"]["content"][0]["text"]
+    assert "clipcite failed" in r["result"]["content"][0]["text"]
 
 
 # ─── TRANSPORT ────────────────────────────────────────────────────────────────
@@ -98,7 +98,10 @@ def test_malformed_frame_does_not_kill_the_session():
     stdin = io.StringIO("this is not json\n" + json.dumps(req("initialize")) + "\n")
     out = io.StringIO()
     serve(stdin, out)
-    assert len([l for l in out.getvalue().split("\n") if l]) == 1
+    lines = [json.loads(l) for l in out.getvalue().split("\n") if l]
+    assert len(lines) == 2
+    assert lines[0]["error"]["code"] == -32700   # JSON-RPC parse error, then the session goes on
+    assert "result" in lines[1]
 
 
 def test_blank_lines_are_skipped():

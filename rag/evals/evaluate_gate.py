@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-DATASET_PATH = Path(__file__).resolve().parent / "dataset_answergate_v1.json"
+DATASET_PATH = Path(__file__).resolve().parent / "dataset_clipcite_v1.json"
 
 
 def score_gate(dataset: list[dict], verdict_by_key: dict) -> dict:
@@ -90,7 +90,8 @@ def run(workspace_id: str) -> dict:
         # property of the provider and exactly what this harness exists to measure. Crashing
         # here would let the worst providers avoid producing a number at all.
         try:
-            raw = generate_content(build_answer_gate_prompt(question, chunks), task="gate")
+            raw = generate_content(build_answer_gate_prompt(question, chunks), task="gate",
+                                   expect_json=True)   # same call as production clips.py
             verdicts, rejections = parse_answer_gate_response(raw, chunks)
         except ValueError as e:
             unusable += 1

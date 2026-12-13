@@ -13,6 +13,7 @@ Built per-workspace, in memory. Cheap to rebuild whenever a new video is added.
 """
 
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -28,15 +29,33 @@ def tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower())
 
 
+class LuceneBM25(BM25Okapi):
+    """BM25Okapi with Lucene's IDF: log(1 + (N - n + 0.5) / (n + 0.5)).
+
+    rank_bm25's own IDF is not monotone: a word in exactly half the chunks gets 0 (so a
+    2-chunk corpus matches nothing), while words in MORE than half are floored UP to
+    epsilon * average_idf, letting stopwords outscore the topical term. Lucene's form is
+    always positive and falls as a word gets more common.
+    """
+
+    def _calc_idf(self, nd):
+        n_docs = self.corpus_size
+        self.idf = {word: math.log(1 + (n_docs - n + 0.5) / (n + 0.5)) for word, n in nd.items()}
+
+
 def build_bm25_index(chunks: list[dict]):
     """Returns (bm25_index, chunks) — chunks kept alongside since BM25 only knows token lists."""
+    if not chunks:
+        return None, chunks   # rank_bm25 divides by the corpus size
     tokenized_corpus = [tokenize(c["text"]) for c in chunks]
-    bm25 = BM25Okapi(tokenized_corpus)
+    bm25 = LuceneBM25(tokenized_corpus)
     return bm25, chunks
 
 
-def bm25_search(bm25: BM25Okapi, chunks: list[dict], query: str, top_k: int = 10) -> list[dict]:
+def bm25_search(bm25: BM25Okapi | None, chunks: list[dict], query: str, top_k: int = 10) -> list[dict]:
     """Returns chunks ranked by keyword overlap, each with a bm25_score attached."""
+    if bm25 is None:
+        return []
     tokenized_query = tokenize(query)
     scores = bm25.get_scores(tokenized_query)
     ranked_indices = sorted(range(len(scores)), key=lambda i: -scores[i])[:top_k]

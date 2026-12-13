@@ -13,6 +13,7 @@ is actually irrelevant" problem.
 """
 
 import sys
+import threading
 from pathlib import Path
 
 from sentence_transformers import CrossEncoder
@@ -21,12 +22,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.config import RERANKER_MODEL, RERANK_KEEP_TOP
 
 _reranker = None
+_reranker_lock = threading.Lock()   # API request threads and the job worker can race the first load
 
 
 def get_reranker():
     global _reranker
     if _reranker is None:
-        _reranker = CrossEncoder(RERANKER_MODEL)
+        with _reranker_lock:
+            if _reranker is None:
+                _reranker = CrossEncoder(RERANKER_MODEL)
     return _reranker
 
 

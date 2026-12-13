@@ -121,6 +121,9 @@ def parse_answer_gate_response(raw: str, chunks: list[dict]) -> tuple[list[dict]
     failure, not a verdict, and the caller must treat it as such.
     """
     parsed = _load_json_or_raise(raw, "answer-gate")
+    items = parsed.get("verdicts") if isinstance(parsed, dict) else None
+    if not isinstance(items, list):
+        raise ValueError("answer-gate reply is valid JSON but has no 'verdicts' list")
 
     text_by_id = {c["chunk_id"]: c["text"] for c in chunks}
     chunk_sentences = {c["chunk_id"]: sentences_of(c) for c in chunks}
@@ -128,10 +131,13 @@ def parse_answer_gate_response(raw: str, chunks: list[dict]) -> tuple[list[dict]
     rejections: list[dict] = []
     seen_ids: set[str] = set()
 
-    for item in parsed.get("verdicts", []):
-        chunk_id = item.get("chunk_id", "")
-        verdict = item.get("verdict", "")
-        span = (item.get("span") or "").strip()
+    for item in items:
+        if not isinstance(item, dict):
+            rejections.append({"reason": f"verdict is not an object: {item!r}", "chunk_id": ""})
+            continue
+        chunk_id = str(item.get("chunk_id", ""))
+        verdict = str(item.get("verdict", ""))
+        span = str(item.get("span") or "").strip()
 
         # Guard 0: one verdict per chunk. A model that returns the same chunk twice with
         # conflicting verdicts is not giving us a decision — keeping both would let the
@@ -217,6 +223,30 @@ def build_watch_url(video_id: str, start_seconds: float, lead: int | None = None
         lead = CLIP_LINK_LEAD_SECONDS
     t = max(0, int(start_seconds) - lead)
     return f"https://youtu.be/{video_id}?t={t}"
+
+
+def answer_start_seconds(chunk: dict, span: str) -> float:
+    """When the sentence holding the span starts, interpolated by word position in the chunk.
+
+    The same word-position estimate ingestion/chunker.py uses for chunk times. Without it a
+    link to an answer in a chunk's last sentence lands up to a minute early. Falls back to
+    the chunk start, never earlier.
+    """
+    start = float(chunk.get("start_seconds") or 0.0)
+    end = float(chunk.get("end_seconds") or 0.0)
+    text = normalize_whitespace(chunk.get("text") or "")
+    at = text.find(normalize_whitespace(span)) if span else -1
+    total_words = len(text.split())
+    if at < 0 or not total_words or end <= start:
+        return start
+    span_word = len(text[:at + 1].split()) - 1
+    words_before = 0
+    for sentence in sentences_of(chunk):
+        n = len(sentence.split())
+        if words_before + n > span_word:
+            break
+        words_before += n
+    return start + words_before / total_words * (end - start)
 
 
 def build_skip_report(all_videos: list[dict], answering_video_ids: set[str]) -> dict:
@@ -311,23 +341,13 @@ def _default_retrieve(question: str, workspace_id: str) -> list[dict]:
     without torch or qdrant — see this module's docstring.
     """
     from core.config import RERANK_KEEP_TOP, VECTOR_TOP_K
-    from retrieval.bm25 import load_workspace_chunks
     from retrieval.hybrid import hybrid_search
     from retrieval.reranker import rerank
 
+    # hybrid_search already joins is_estimated from chunks.json, so it is set whichever
+    # retriever surfaced the chunk.
     fused = hybrid_search(question, workspace_id=workspace_id, top_k=VECTOR_TOP_K)
-    reranked = rerank(question, fused, top_k=RERANK_KEEP_TOP)
-
-    # is_estimated is NOT in the Qdrant payload (see vector_store.py), but BM25 loads
-    # chunks.json and carries it. RRF keeps whichever copy it saw first, so without this
-    # join the field's presence depends on which retriever surfaced the chunk — making the
-    # `~` marker and the ranking tie-break fire nondeterministically. Joining here fixes it
-    # for ALREADY-INDEXED workspaces too, which adding it to the payload would not.
-    estimated_by_id = {c["chunk_id"]: bool(c.get("is_estimated"))
-                       for c in load_workspace_chunks(workspace_id)}
-    for c in reranked:
-        c["is_estimated"] = estimated_by_id.get(c["chunk_id"], c.get("is_estimated", False))
-    return reranked
+    return rerank(question, fused, top_k=RERANK_KEEP_TOP)
 
 
 def _default_generate(prompt: str, task: str | None = None) -> str:
@@ -382,15 +402,22 @@ def find_clips(
 
     # ─── The gate: one batched call over every candidate ───────────────────────
     verdicts = []
-    gate_ran = True
-    if candidates:
+    if not candidates:
+        errors.append("retrieval returned no excerpts for this question, so nothing was checked")
+    else:
         try:
             raw = generate_fn(build_answer_gate_prompt(question, candidates), task="gate")
             llm_calls += 1
             verdicts, rejections = parse_answer_gate_response(raw, candidates)
+            unjudged = len(candidates) - len(verdicts)
+            if unjudged:
+                errors.append(f"answer gate gave no usable verdict for {unjudged} of "
+                              f"{len(candidates)} excerpt(s); those were not checked")
         except Exception as e:
-            gate_ran = False
             errors.append(f"answer gate failed (no verdicts obtained): {e}")
+    # Fail closed: an excerpt without a verdict has not been checked, and with no verdict at
+    # all nothing has. That must read "could not determine", never "no clip answers".
+    gate_ran = bool(verdicts)
 
     answering_ids = {v["chunk_id"] for v in verdicts if v["verdict"] == "answers"}
     span_by_id = {v["chunk_id"]: v["span"] for v in verdicts}
@@ -402,21 +429,23 @@ def find_clips(
     kept.sort(key=lambda c: (-(c.get("rerank_score") or 0.0), bool(c.get("is_estimated"))))
 
     # Chunks OVERLAP by design (CHUNK_OVERLAP_WORDS), so one sentence lives in two chunks
-    # and the gate rightly labels both "answers" — producing two clips with the same quote
-    # at nearly the same timestamp. knowledge/claim_clusterer.py documents this exact
-    # failure mode for claims; it applies identically here.
+    # and the gate rightly labels both "answers" — producing two clips of the same moment.
+    # A clip is a duplicate only if it is from the SAME video and its time range overlaps a
+    # kept one. Different videos are never deduped: two channels saying the same words are
+    # two sources.
     #
     # Dedupe AFTER sorting so the best-ranked survives, and BEFORE the cap so the freed
     # slots go to genuinely different answers. We keep the first and drop the later rather
     # than merging spans: a span may only be shown against a chunk that actually contains
     # it, so adopting a longer span from a different chunk would break the verbatim guarantee.
     deduped: list[dict] = []
-    kept_spans: list[str] = []
     for c in kept:
-        span_norm = normalize_whitespace(span_by_id.get(c["chunk_id"], "")).lower()
-        if span_norm and any(span_norm in s or s in span_norm for s in kept_spans):
+        start, end = float(c.get("start_seconds") or 0.0), float(c.get("end_seconds") or 0.0)
+        if any(k["video_id"] == c["video_id"]
+               and start < float(k.get("end_seconds") or 0.0)
+               and float(k.get("start_seconds") or 0.0) < end
+               for k in deduped):
             continue
-        kept_spans.append(span_norm)
         deduped.append(c)
 
     kept = deduped[:CLIP_MAX_RETURNED]
@@ -434,7 +463,8 @@ def find_clips(
             "end_seconds": float(c.get("end_seconds") or 0.0),
             "is_estimated": bool(c.get("is_estimated")),
             "span": span_by_id.get(c["chunk_id"], ""),
-            "watch_url": build_watch_url(c["video_id"], c.get("start_seconds") or 0),
+            "watch_url": build_watch_url(
+                c["video_id"], answer_start_seconds(c, span_by_id.get(c["chunk_id"], ""))),
             "conflicts_with": [],
         }
         for i, c in enumerate(kept, start=1)
@@ -452,12 +482,18 @@ def find_clips(
             # A conflict-check failure must not discard perfectly good clips.
             errors.append(f"conflict check unavailable: {e}")
 
-    # The skip report is a claim: "these videos contain nothing that answers you." If the
-    # gate never returned verdicts we have not checked, so we must not make that claim —
-    # otherwise a rate limit renders as "4h you can skip", which is worse than no answer.
-    # A failed CONFLICT check does not invalidate it; only a failed gate does.
-    skipped = (build_skip_report(all_videos, {c["video_id"] for c in clips}) if gate_ran
-               else {"video_count": 0, "total_seconds": 0, "video_ids": []})
+    # The skip report is a claim: "the gate judged this video's excerpts and none answer."
+    # So it is built from the gate's verdicts, not the capped and deduped clips (a video
+    # whose answer lost its slot to the cap still answers), and only covers videos the gate
+    # judged at least once. A video it never saw was not checked, and a rate limit must not
+    # render as "4h you can skip". A failed CONFLICT check does not affect either list.
+    video_by_chunk = {c["chunk_id"]: c["video_id"] for c in candidates}
+    judged_video_ids = {video_by_chunk[v["chunk_id"]] for v in verdicts}
+    answering_video_ids = {video_by_chunk[cid] for cid in answering_ids}
+    skipped = build_skip_report(
+        [v for v in all_videos if v["video_id"] in judged_video_ids], answering_video_ids)
+    not_checked = build_skip_report(
+        [v for v in all_videos if v["video_id"] not in judged_video_ids], set())
 
     return {
         "question": question,
@@ -465,6 +501,7 @@ def find_clips(
         "provider": os.environ.get("LLM_BACKEND", "auto"),
         "clips": clips,
         "skipped": skipped,
+        "not_checked": not_checked,
         "gate_ran": gate_ran,
         "llm_calls": llm_calls,
         "rejections": rejections,
@@ -479,6 +516,9 @@ def render_clips(result: dict) -> str:
     lines: list[str] = []
     clips = result["clips"]
     skipped = result["skipped"]
+    not_checked = (result.get("not_checked") or {}).get("video_count")
+    not_checked_line = (f"{not_checked} video(s) not checked: the answer gate judged no "
+                        f"excerpt from them" if not_checked else None)
 
     if result["errors"]:
         lines.append("ERRORS (results below may be incomplete):")
@@ -492,10 +532,12 @@ def render_clips(result: dict) -> str:
         if result.get("gate_ran", True):
             lines.append(f'No clip in this workspace answers: "{result["question"]}"')
             lines.append("The topic may be mentioned without being answered.")
+            if not_checked_line:
+                lines.append(not_checked_line)
         else:
             lines.append(f'COULD NOT DETERMINE an answer for: "{result["question"]}"')
-            lines.append("The answer gate did not run, so nothing here has been checked. "
-                         "This is not the same as 'no answer exists' — retry.")
+            lines.append("The answer gate gave no usable verdict, so nothing here has been "
+                         "checked. This is not the same as 'no answer exists' — retry.")
         return "\n".join(lines)
 
     lines.append(f'{len(clips)} clip(s) answer: "{result["question"]}"')
@@ -515,8 +557,10 @@ def render_clips(result: dict) -> str:
 
     if skipped["video_count"]:
         saved = format_duration(skipped["total_seconds"])
-        lines.append(f'{skipped["video_count"]} video(s) had no answering clip '
+        lines.append(f'{skipped["video_count"]} video(s) checked with no answering clip '
                      f'— {saved} you can skip')
+    if not_checked_line:
+        lines.append(not_checked_line)
 
     if result["rejections"]:
         lines.append(f'({len(result["rejections"])} model output(s) rejected by validation)')

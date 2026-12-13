@@ -106,6 +106,26 @@ def _sig_write(ws_dir: Path, tag: str, sig: str) -> None:
     (ws_dir / f".{tag}.sig").write_text(sig)
 
 
+def _claims_for_sig(claims: list) -> list:
+    """Whole claim records minus cluster_id, which clustering itself writes back."""
+    return [{k: v for k, v in c.items() if k != "cluster_id"} for c in claims]
+
+
+def _write_json_atomic(path: Path, data) -> None:
+    """Temp file in the same directory + os.replace: a crash leaves the old file or the new
+    one, never a truncated one."""
+    import tempfile
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        os.chmod(tmp, 0o644)   # mkstemp makes 0600; keep the mode a plain open() gave before
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
 def _require_file(path: Path, hint: str) -> bool:
     """Print a friendly message and return False if a required file is missing."""
     if not path.exists():
@@ -140,11 +160,10 @@ def cmd_ingest(args):
     """
     Steps 1-2: parse output.json, chunk it, and MERGE into the workspace.
 
-    Ingest is additive, not replace: it loads the workspace's existing videos.json /
-    chunks.json and only appends what's genuinely new. Deduplication uses the existing
-    per-chunk content_hash — re-ingesting a video already in the corpus produces identical
-    hashes, so nothing is added (a true no-op instead of a duplicate). This is what lets
-    you build a multi-video workspace by ingesting one output.json at a time.
+    Ingest is additive per video: videos already in the workspace and not in this file are
+    kept. A video that IS in this file replaces its previous chunks wholesale, so a
+    re-transcribed video never keeps stale text or duplicate chunk_ids. Re-ingesting an
+    unchanged video (same chunk_ids and content hashes) is a no-op.
     """
     from dataclasses import asdict
     from collections import defaultdict
@@ -164,48 +183,51 @@ def cmd_ingest(args):
     existing_videos = json.load(open(videos_path)) if videos_path.exists() else []
     existing_chunks = json.load(open(chunks_path)) if chunks_path.exists() else []
     existing_video_ids = {v["video_id"] for v in existing_videos}
-    existing_hashes = {c["content_hash"] for c in existing_chunks}
+    old_chunks = defaultdict(list)
+    for c in existing_chunks:
+        old_chunks[c["video_id"]].append(c)
 
     # New material from this raw file.
     new_videos = load_videos(args.raw_path)
-    new_chunks = chunk_all_videos(new_videos, args.workspace_id)
-    chunks_by_video = defaultdict(list)
-    for c in new_chunks:
-        chunks_by_video[c.video_id].append(c)
+    new_chunks = defaultdict(list)
+    for c in chunk_all_videos(new_videos, args.workspace_id):
+        new_chunks[c.video_id].append(asdict(c))
 
-    added_videos, skipped_videos = [], []
-    added_chunks, skipped_chunk_count = [], 0
+    empty = [v.video_id for v in new_videos if not new_chunks[v.video_id]]
+    if not new_videos or empty:
+        raise ValueError(f"empty transcript (0 chunks) for {', '.join(empty) or args.raw_path}; "
+                         f"nothing was ingested")
 
+    def fingerprint(chunks):
+        return [(c["chunk_id"], c["content_hash"]) for c in chunks]
+
+    added, replaced, unchanged = [], [], []
     for v in new_videos:
-        v_new_chunks = [c for c in chunks_by_video[v.video_id] if c.content_hash not in existing_hashes]
-        skipped_chunk_count += len(chunks_by_video[v.video_id]) - len(v_new_chunks)
-        already_have_video = v.video_id in existing_video_ids
+        if v.video_id not in existing_video_ids:
+            added.append(v.video_id)
+        elif fingerprint(old_chunks[v.video_id]) == fingerprint(new_chunks[v.video_id]):
+            unchanged.append(v.video_id)
+        else:
+            replaced.append(v.video_id)
 
-        if not v_new_chunks and already_have_video:
-            skipped_videos.append(v.video_id)   # fully duplicate -> no-op
-            continue
-        if not already_have_video:
-            added_videos.append(v)
-            existing_video_ids.add(v.video_id)
-        for c in v_new_chunks:
-            added_chunks.append(c)
-            existing_hashes.add(c.content_hash)
-
-    merged_videos = existing_videos + [asdict(v) for v in added_videos]
-    merged_chunks = existing_chunks + [asdict(c) for c in added_chunks]
+    changed = set(added) | set(replaced)
+    new_video_by_id = {v.video_id: asdict(v) for v in new_videos}
+    merged_videos = ([new_video_by_id[v["video_id"]] if v["video_id"] in changed else v
+                      for v in existing_videos]
+                     + [new_video_by_id[vid] for vid in added])
+    merged_chunks = ([c for c in existing_chunks if c["video_id"] not in changed]
+                     + [c for v in new_videos if v.video_id in changed for c in new_chunks[v.video_id]])
 
     ws_dir.mkdir(parents=True, exist_ok=True)
-    with open(videos_path, "w", encoding="utf-8") as f:
-        json.dump(merged_videos, f, indent=2)
-    with open(chunks_path, "w", encoding="utf-8") as f:
-        json.dump(merged_chunks, f, indent=2)
+    # Chunks first: if we die between the two, no video is listed without its chunks.
+    _write_json_atomic(chunks_path, merged_chunks)
+    _write_json_atomic(videos_path, merged_videos)
 
-    print(f"videos: +{len(added_videos)} added, {len(skipped_videos)} skipped (already in corpus) "
-          f"-> {len(merged_videos)} total")
-    print(f"chunks: +{len(added_chunks)} added, {skipped_chunk_count} skipped (duplicate content_hash) "
-          f"-> {len(merged_chunks)} total")
-    if skipped_videos:
-        print(f"  no-op videos: {', '.join(skipped_videos)}")
+    print(f"videos: +{len(added)} added, {len(replaced)} replaced (new transcript), "
+          f"{len(unchanged)} unchanged -> {len(merged_videos)} total")
+    print(f"chunks: {len(merged_chunks)} total")
+    if unchanged:
+        print(f"  no-op videos: {', '.join(unchanged)}")
 
 
 def cmd_index(args):
@@ -218,7 +240,7 @@ def cmd_index(args):
         return
     chunks = json.load(open(chunks_path))
     n = upsert_chunks(chunks)
-    print(f"Indexed {n} chunk(s) from {chunks_path}")
+    print(f"Embedded {n} new chunk(s) from {chunks_path}")
 
 
 def cmd_extract_claims(args):
@@ -237,10 +259,13 @@ def cmd_extract_claims(args):
     chunks = [TranscriptChunk(**c) for c in chunks_raw]
 
     cache = load_claim_cache(args.workspace_id)
-    claims, rejections, cache, stats = extract_claims_for_chunks(
-        chunks, batch_size=CLAIM_EXTRACTION_BATCH_SIZE, cache=cache,
-    )
-    save_claim_cache(cache, args.workspace_id)
+    try:
+        claims, rejections, cache, stats = extract_claims_for_chunks(
+            chunks, batch_size=CLAIM_EXTRACTION_BATCH_SIZE, cache=cache,
+        )
+    finally:
+        # The cache is filled in place per batch: keep what was paid for even on an error.
+        save_claim_cache(cache, args.workspace_id)
 
     print(f"chunks: {stats['cached_chunks']} cached-skipped, {stats['new_chunks']} newly extracted "
           f"({stats['gemini_calls']} Gemini calls)")
@@ -248,6 +273,9 @@ def cmd_extract_claims(args):
     if rejections:
         for r in rejections:
             print(f"  REJECTED: {r.get('reason')}")
+    if stats["failed_batches"]:
+        print(f"⚠️  {stats['failed_batches']} batch(es) got an unparseable reply and were NOT cached. "
+              f"Re-run extract-claims to retry them.")
 
     out_path = save_claims_to_workspace(claims, args.workspace_id)
     print(f"Saved to {out_path}")
@@ -258,11 +286,8 @@ def cmd_cluster(args):
 
     Skips entirely (0 Gemini calls) if claims + thresholds are unchanged since last run,
     unless --force is passed. This is the main free-tier saver on re-runs."""
-    from core.config import (
-        WORKSPACES_DIR, WITHIN_VIDEO_MERGE_THRESHOLD,
-        CLAIM_CLUSTER_GRAY_ZONE_LOW, CROSS_VIDEO_ADJUDICATION_FLOOR,
-    )
-    from knowledge.claim_clusterer import run_clustering_for_workspace
+    from core.config import WORKSPACES_DIR, CROSS_VIDEO_ADJUDICATION_FLOOR, EMBEDDING_MODEL
+    from knowledge.claim_clusterer import run_clustering_for_workspace, SAME_VIDEO_MERGE_THRESHOLD
 
     ws = Path(WORKSPACES_DIR) / args.workspace_id
     claims_path = ws / "claims.json"
@@ -270,13 +295,18 @@ def cmd_cluster(args):
         return
 
     claims_raw = json.load(open(claims_path))
-    sig = _signature([c["claim"] for c in claims_raw],
-                     WITHIN_VIDEO_MERGE_THRESHOLD, CLAIM_CLUSTER_GRAY_ZONE_LOW,
-                     CROSS_VIDEO_ADJUDICATION_FLOOR)
+    sig = _signature(_claims_for_sig(claims_raw), SAME_VIDEO_MERGE_THRESHOLD,
+                     CROSS_VIDEO_ADJUDICATION_FLOOR, EMBEDDING_MODEL)
 
     if not getattr(args, "force", False) and (ws / "clusters.json").exists() and _sig_unchanged(ws, "cluster", sig):
-        n = len(json.load(open(ws / "clusters.json")))
-        print(f"✓ claims + thresholds unchanged — reusing {n} cached clusters "
+        clusters = json.load(open(ws / "clusters.json"))
+        # extract-claims rewrites claims.json without cluster_id; put them back for free.
+        cluster_of = {m: cl["cluster_id"] for cl in clusters for m in cl["member_claim_ids"]}
+        if any(c.get("cluster_id") != cluster_of.get(c["claim_id"]) for c in claims_raw):
+            for c in claims_raw:
+                c["cluster_id"] = cluster_of.get(c["claim_id"])
+            _write_json_atomic(claims_path, claims_raw)
+        print(f"✓ claims + thresholds unchanged — reusing {len(clusters)} cached clusters "
               f"(0 Gemini calls). Use --force to re-run.")
         return
 
@@ -288,10 +318,8 @@ def cmd_cluster(args):
         _sig_write(ws, "cluster", sig)
     multi = [c for c in clusters if c["size"] > 1]
     print(f"{len(claims)} claims -> {len(clusters)} clusters ({len(multi)} with 2+ members)")
-    print(f"adjudication calls: within-video={stats['within_adjudications']}, "
-          f"cross-video={stats['cross_adjudications']} "
-          f"(total={stats['within_adjudications'] + stats['cross_adjudications']}); "
-          f"cross-video merges kept={stats['cross_merges']}")
+    print(f"same-video auto-merges={stats['within_auto_merges']}; cross-video adjudication "
+          f"calls={stats['cross_adjudications']}, cross-video merges kept={stats['cross_merges']}")
     if errors:
         print(f"⚠️  {errors} adjudication(s) FAILED (LLM/infra, not a real verdict) — those pairs "
               f"were left un-merged and this run was NOT cached. Re-run to retry them.")
@@ -301,17 +329,19 @@ def cmd_synthesize(args):
     """Step 12: cross-video agreement/disagreement analysis + cross-source themes.
 
     Skips (0 Gemini calls) if claims + clusters are unchanged since last run, unless --force."""
-    from core.config import WORKSPACES_DIR
-    from knowledge.synthesizer import run_synthesis_for_workspace
+    from core.config import WORKSPACES_DIR, CROSS_SOURCE_THEME_FLOOR, EMBEDDING_MODEL
+    from knowledge.synthesizer import run_synthesis_for_workspace, THEME_TOP_K
 
     ws = Path(WORKSPACES_DIR) / args.workspace_id
     if not _require_file(ws / "clusters.json", "Run 'cluster' first."):
         return
 
-    claims_raw = json.load(open(ws / "claims.json")) if (ws / "claims.json").exists() else []
-    clusters_raw = json.load(open(ws / "clusters.json"))
-    sig = _signature([c["claim"] for c in claims_raw],
-                     [cl["member_claim_ids"] for cl in clusters_raw])
+    def load(name):
+        return json.load(open(ws / name)) if (ws / name).exists() else []
+
+    channel_by_video = {v["video_id"]: v.get("channel") for v in load("videos.json")}
+    sig = _signature(_claims_for_sig(load("claims.json")), load("clusters.json"), channel_by_video,
+                     CROSS_SOURCE_THEME_FLOOR, THEME_TOP_K, EMBEDDING_MODEL)
 
     if not getattr(args, "force", False) and (ws / "cross_source_themes.json").exists() and _sig_unchanged(ws, "synthesis", sig):
         themes = json.load(open(ws / "cross_source_themes.json"))
@@ -319,8 +349,12 @@ def cmd_synthesize(args):
               f"(0 Gemini calls). Use --force to re-run.")
         return
 
-    results, themes = run_synthesis_for_workspace(args.workspace_id)
-    _sig_write(ws, "synthesis", sig)
+    results, themes, failed = run_synthesis_for_workspace(args.workspace_id)
+    if failed:
+        print(f"⚠️  {failed} relationship call(s) FAILED and are labeled 'related' as placeholders; "
+              f"this run was NOT cached. Re-run to retry them.")
+    else:
+        _sig_write(ws, "synthesis", sig)
     single = [r for r in results if r.relationship == "single_source"]
     multi = [r for r in results if r.relationship != "single_source"]
     print(f"{len(results)} clusters synthesized ({len(single)} single-source, {len(multi)} cross-video)")
@@ -533,7 +567,8 @@ def cmd_report(args):
         lines.append("_No cross-source themes detected yet (need 2+ videos discussing overlapping points)._\n")
     for t in themes:
         rel = t.get("relationship", "related").replace("_", " ")
-        lines.append(f"### {rel.title()} — across {', '.join(t.get('videos', []))}")
+        titles = ", ".join(vmeta.get(v, {}).get("title", v) for v in t.get("videos", []))
+        lines.append(f"### {rel.title()} — across {titles}")
         if t.get("synthesis_note"):
             lines.append(f"> {t['synthesis_note']}\n")
         for cid in t.get("member_claim_ids", []):
@@ -542,19 +577,37 @@ def cmd_report(args):
         lines.append("")
 
     lines.append("## Most-emphasized points per source\n")
-    lines.append("_Claims a creator made more than once (grouped by the within-video merge policy) "
+    lines.append("_Claims a creator made more than once at different points in one video "
                  "— a proxy for the points each creator stressed._\n")
     prov = {c["claim_id"]: ((c.get("evidence") or [{}])[0].get("chunk_id", "").rsplit("_c", 1)[0]
                             or c.get("video_id")) for c in claims}
-    emphasized = [cl for cl in clusters if cl["size"] > 1]
+
+    def times_said(member_ids):
+        # Chunks overlap, so one sentence is often extracted from two neighbouring chunks.
+        # Same evidence text from adjacent chunks is one mention, not a repeat.
+        seen = []
+        for m in member_ids:
+            ev = (claim_by_id.get(m, {}).get("evidence") or [{}])[0]
+            text = " ".join(str(ev.get("evidence_text", "")).lower().split())
+            idx = chunks.get(ev.get("chunk_id", ""), {}).get("chunk_index")
+            if not any(t == text and None not in (i, idx) and abs(i - idx) <= 1 for t, i in seen):
+                seen.append((text, idx))
+        return len(seen)
+
+    emphasized = []
+    for cl in clusters:
+        if len({prov.get(m) for m in cl["member_claim_ids"]}) == 1:   # cross-video is a theme
+            n = times_said(cl["member_claim_ids"])
+            if n > 1:
+                emphasized.append((n, cl))
     if not emphasized:
         lines.append("_No repeated claims detected._\n")
-    for cl in sorted(emphasized, key=lambda c: -c["size"]):
-        vids = {prov.get(m) for m in cl["member_claim_ids"]}
-        vtitle = ", ".join(sorted(vmeta.get(v, {}).get("title", v or "?") for v in vids))
+    for n, cl in sorted(emphasized, key=lambda x: -x[0]):
+        vid = prov.get(cl["member_claim_ids"][0])
+        vtitle = vmeta.get(vid, {}).get("title", vid or "?")
         first = claim_by_id.get(cl["member_claim_ids"][0])
         if first:
-            lines.append(f"- ({cl['size']}×, *{vtitle}*) {cite(first)}")
+            lines.append(f"- ({n}×, *{vtitle}*) {cite(first)}")
     lines.append("")
 
     out = ws / "report.md"
@@ -583,10 +636,14 @@ def cmd_add(args):
             print("   Tip: to process a file of URLs use → python3 cli.py batch <file> <workspace>")
         return
 
-    scraper = Path(__file__).resolve().parent.parent / "scraper" / "youtube.py"
-    if not scraper.exists():
-        print(f"ERROR: scraper not found at {scraper}")
-        return
+    # A git checkout has ../scraper; the pip package ships it inside as clipcite/scraper.
+    here = Path(__file__).resolve().parent
+    candidates = [here.parent / "scraper" / "youtube.py", here / "scraper" / "youtube.py"]
+    scraper = next((c for c in candidates if c.is_file()), None)
+    if scraper is None:
+        raise FileNotFoundError(
+            f"scraper not found (looked in {', '.join(str(c) for c in candidates)}). "
+            f"Scrape elsewhere and run 'ingest <output.json> {workspace_id}' instead.")
 
     tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
     tmp.close()
@@ -594,7 +651,7 @@ def cmd_add(args):
     try:
         print(f"📡 Scraping: {url}")
         subprocess.run(
-            ["python3", str(scraper), url, "--engine", args.engine, "--output", tmp.name],
+            [sys.executable, str(scraper), url, "--engine", args.engine, "--output", tmp.name],
             check=True,
         )
 

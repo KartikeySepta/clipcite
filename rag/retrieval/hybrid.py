@@ -44,19 +44,37 @@ def reciprocal_rank_fusion(*ranked_lists: list[dict], id_key: str = "chunk_id", 
     return [{**item_lookup[item_id], "rrf_score": rrf_scores[item_id]} for item_id in fused_ids]
 
 
+_index_cache: dict = {}   # chunks.json path -> (mtime_ns, bm25_index, chunks, chunk_by_id)
+
+
+def _workspace_index(workspace_id: str):
+    """BM25 index + chunks for a workspace, rebuilt only when chunks.json changes."""
+    path = Path(WORKSPACES_DIR) / workspace_id / "chunks.json"
+    mtime = path.stat().st_mtime_ns
+    cached = _index_cache.get(path)
+    if cached is None or cached[0] != mtime:
+        bm25_index, chunks = build_bm25_index(load_workspace_chunks(workspace_id))
+        cached = (mtime, bm25_index, chunks, {c["chunk_id"]: c for c in chunks})
+        _index_cache[path] = cached
+    return cached[1:]
+
+
 def hybrid_search(query: str, workspace_id: str, top_k: int = 10) -> list[dict]:
     """
     Full hybrid retrieval: run vector + BM25 in parallel, fuse with RRF.
     Returns the fused, ranked list — this is what Step 8 (reranking) will take as input.
     """
-    chunks = load_workspace_chunks(workspace_id)
-    bm25_index, chunks = build_bm25_index(chunks)
+    bm25_index, chunks, chunk_by_id = _workspace_index(workspace_id)
 
     vector_results = vector_search(query, workspace_id=workspace_id, top_k=VECTOR_TOP_K)
     bm25_results = bm25_search(bm25_index, chunks, query, top_k=BM25_TOP_K)
 
     fused = reciprocal_rank_fusion(vector_results, bm25_results, id_key="chunk_id")
-    return fused[:top_k]
+    # is_estimated is NOT in the Qdrant payload (see vector_store.py); only chunks.json has
+    # it. RRF keeps the LAST copy it saw, i.e. BM25's when both retrievers found a chunk, so
+    # without this join the `~` marker would depend on which retriever surfaced the chunk.
+    return [{**c, "is_estimated": bool(chunk_by_id.get(c["chunk_id"], c).get("is_estimated"))}
+            for c in fused[:top_k]]
 
 
 if __name__ == "__main__":

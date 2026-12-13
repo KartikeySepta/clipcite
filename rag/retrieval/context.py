@@ -23,9 +23,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 WORDS_TO_TOKENS_RATIO = 1.3
 
 
-def format_timestamp(seconds: float) -> str:
-    """123.4 -> '2:03'. Hours included only if >= 1 hour."""
-    seconds = int(seconds)
+def format_timestamp(seconds: float | None) -> str:
+    """123.4 -> '2:03'. Hours included only if >= 1 hour. A missing time renders as 0:00."""
+    seconds = int(seconds or 0)
     h, remainder = divmod(seconds, 3600)
     m, s = divmod(remainder, 60)
     if h:
@@ -34,8 +34,8 @@ def format_timestamp(seconds: float) -> str:
 
 
 def format_timestamp_range(chunk: dict) -> str:
-    start = format_timestamp(chunk["start_seconds"])
-    end = format_timestamp(chunk["end_seconds"])
+    start = format_timestamp(chunk.get("start_seconds"))
+    end = format_timestamp(chunk.get("end_seconds"))
     prefix = "~" if chunk.get("is_estimated") else ""
     return f"{prefix}{start}–{prefix}{end}"
 

@@ -13,7 +13,7 @@ Register it with an MCP client:
 
   {
     "mcpServers": {
-      "answergate": {
+      "clipcite": {
         "command": "python3",
         "args": ["/absolute/path/to/rag/mcp_server.py"],
         "env": {"GEMINI_API_KEY": "..."}
@@ -25,6 +25,7 @@ Offline self-test (no network, no models):
   python3 mcp_server.py --test-protocol
 """
 
+import contextlib
 import json
 import sys
 from pathlib import Path
@@ -32,7 +33,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "answergate", "version": "0.1.0"}
+SERVER_INFO = {"name": "clipcite", "version": "0.1.0"}
 
 TOOLS = [
     {
@@ -96,33 +97,41 @@ def tool_search_clips(workspace: str, question: str) -> str:
 
 # ─── JSON-RPC plumbing ────────────────────────────────────────────────────────
 
+def _error(req_id, code: int, message: str) -> dict:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
 def handle(request: dict) -> dict | None:
     """Return a JSON-RPC response, or None for notifications (which take no reply)."""
+    # A notification is a request with no "id" member at all; it is never answered.
+    if "id" not in request:
+        return None
     method = request.get("method", "")
-    req_id = request.get("id")
+    req_id = request["id"]
 
     def ok(result):
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
     def err(code, message):
-        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+        return _error(req_id, code, message)
 
     if method == "initialize":
         return ok({"protocolVersion": PROTOCOL_VERSION,
                    "capabilities": {"tools": {}},
                    "serverInfo": SERVER_INFO})
 
-    # Notifications have no id and must not be answered.
-    if req_id is None:
-        return None
+    if method == "ping":
+        return ok({})
 
     if method == "tools/list":
         return ok({"tools": TOOLS})
 
     if method == "tools/call":
         params = request.get("params") or {}
+        args = (params.get("arguments") or {}) if isinstance(params, dict) else None
+        if not isinstance(args, dict):
+            return err(-32602, "params and params.arguments must be objects")
         name = params.get("name")
-        args = params.get("arguments") or {}
         try:
             if name == "list_workspaces":
                 text = tool_list_workspaces()
@@ -136,7 +145,7 @@ def handle(request: dict) -> dict | None:
         except Exception as e:
             # Surface the failure as tool output rather than a protocol error, so the agent
             # can read it and react instead of the whole call vanishing.
-            return ok({"content": [{"type": "text", "text": f"answergate failed: {e}"}],
+            return ok({"content": [{"type": "text", "text": f"clipcite failed: {e}"}],
                        "isError": True})
         return ok({"content": [{"type": "text", "text": text}]})
 
@@ -151,11 +160,23 @@ def serve(stdin=None, stdout=None) -> None:
         line = line.strip()
         if not line:
             continue
+        # A bad frame gets an error reply, never a dead session.
         try:
             request = json.loads(line)
         except json.JSONDecodeError:
-            continue          # a malformed frame must not kill the session
-        response = handle(request)
+            response = _error(None, -32700, "parse error")
+        else:
+            if not isinstance(request, dict):
+                # Also rejects batches, which this protocol revision does not use.
+                response = _error(None, -32600, "invalid request: expected one JSON object")
+            else:
+                # Tool code may print(); keep it off stdout, which carries the protocol.
+                with contextlib.redirect_stdout(sys.stderr):
+                    try:
+                        response = handle(request)
+                    except Exception as e:
+                        response = (_error(request["id"], -32603, f"internal error: {e}")
+                                    if "id" in request else None)
         if response is not None:
             stdout.write(json.dumps(response) + "\n")
             stdout.flush()
@@ -164,7 +185,7 @@ def serve(stdin=None, stdout=None) -> None:
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--test-protocol":
         init = handle({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
-        assert init["result"]["serverInfo"]["name"] == "answergate", init
+        assert init["result"]["serverInfo"]["name"] == "clipcite", init
         tools = handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
         assert {t["name"] for t in tools["result"]["tools"]} == {"search_clips",
                                                                  "list_workspaces"}, tools
@@ -175,7 +196,16 @@ if __name__ == "__main__":
         miss = handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
                        "params": {"name": "search_clips", "arguments": {"workspace": "w"}}})
         assert miss["error"]["code"] == -32602, miss
-        print("MCP protocol OK (initialize, tools/list, notifications, unknown tool, bad args)")
+        assert handle({"jsonrpc": "2.0", "id": 5, "method": "ping"})["result"] == {}
+        assert handle({"jsonrpc": "2.0", "method": "initialize"}) is None
+        import io
+        out = io.StringIO()
+        serve(io.StringIO('{"id": 1,\n42\n[{"jsonrpc":"2.0","id":2,"method":"ping"}]\n'
+                          '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":[1]}\n'), out)
+        codes = [json.loads(l)["error"]["code"] for l in out.getvalue().splitlines()]
+        assert codes == [-32700, -32600, -32600, -32602], codes
+        print("MCP protocol OK (initialize, ping, tools/list, notifications, unknown tool, "
+              "bad args, bad frames)")
         sys.exit(0)
 
     serve()

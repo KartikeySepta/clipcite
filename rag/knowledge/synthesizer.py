@@ -25,26 +25,39 @@ same approach as Step 3's claim_extractor test.
 
 import json
 import os
+import re
 import sys
 from collections import defaultdict
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.models import ClusterSynthesis
-from core.config import WORKSPACES_DIR, GEMINI_MODEL, CROSS_VIDEO_ADJUDICATION_FLOOR, CROSS_SOURCE_THEME_FLOOR
+from core.config import WORKSPACES_DIR, CROSS_SOURCE_THEME_FLOOR
 
 VALID_RELATIONSHIPS = {"single_source", "agreement", "partial_agreement", "contradiction", "different_context", "independent"}
+THEME_TOP_K = 10
+# Set only when the LLM call or its parse failed; never a value the model can return.
+UNCLASSIFIED = "related"
+# Claim ids look like "<video_id>_c0003_claim1" (or older "<video_id>_claim0001"); video ids
+# may contain "-". Matching the id itself ignores whatever punctuation the model wraps it in.
+_CLAIM_ID_RE = re.compile(r"[\w-]+_claim\d+")
 
 
-def compute_cluster_stats(cluster_claims: list[dict]) -> dict:
+def compute_cluster_stats(cluster_claims: list[dict], channel_by_video: dict | None = None) -> dict:
     """
     Pure counting — no LLM involved. This is the "derived signal, not fake confidence"
     part of the design: how many sources support, how many oppose, how many distinct
     channels are represented, how much evidence backs this cluster overall.
+
+    Channels come from videos.json via `channel_by_video`; a video with no channel on
+    record is not counted, rather than counted as a channel of its own.
     """
+    channel_by_video = channel_by_video or {}
     video_ids = {c["video_id"] for c in cluster_claims}
-    channels = {c.get("channel", c["video_id"]) for c in cluster_claims}  # falls back to video_id if channel isn't on the claim
+    channels = {channel_by_video[v] for v in video_ids if channel_by_video.get(v)}
     supporting = sum(1 for c in cluster_claims if c["stance"] == "support")
     contradicting = sum(1 for c in cluster_claims if c["stance"] == "oppose")
     neutral = sum(1 for c in cluster_claims if c["stance"] in ("neutral", "mixed"))
@@ -110,21 +123,20 @@ def parse_relationship_response(raw_json_text: str, valid_claim_ids: set[str]) -
     if relationship not in VALID_RELATIONSHIPS:
         raise ValueError(f"invalid relationship value from model: '{relationship}'")
 
-    # Check the note doesn't reference a claim_id outside this cluster (loose check —
-    # scans for any "claim" substring token that looks like an id and isn't in our set)
-    for token in note.replace(",", " ").replace(")", " ").split():
-        if "_claim" in token and token.strip(".:") not in valid_claim_ids:
-            raise ValueError(f"synthesis_note references unknown claim_id: '{token}'")
+    for cid in _CLAIM_ID_RE.findall(note):
+        if cid not in valid_claim_ids:
+            raise ValueError(f"synthesis_note references unknown claim_id: '{cid}'")
 
     return relationship, note
 
 
-def synthesize_cluster(cluster_id: str, cluster_claims: list[dict]) -> ClusterSynthesis:
+def synthesize_cluster(cluster_id: str, cluster_claims: list[dict],
+                       channel_by_video: dict | None = None) -> ClusterSynthesis:
     """
     For a single cluster: compute derived stats always; call Gemini for relationship
     classification ONLY if claims come from 2+ distinct videos.
     """
-    stats = compute_cluster_stats(cluster_claims)
+    stats = compute_cluster_stats(cluster_claims, channel_by_video)
     member_claim_ids = [c["claim_id"] for c in cluster_claims]
 
     if stats["unique_video_count"] < 2:
@@ -132,10 +144,11 @@ def synthesize_cluster(cluster_id: str, cluster_claims: list[dict]) -> ClusterSy
         relationship = "single_source"
         synthesis_note = None
     else:
-        valid_ids = set(member_claim_ids)
-        prompt = build_relationship_prompt(cluster_claims)
-        raw_response = call_gemini(prompt)
-        relationship, synthesis_note = parse_relationship_response(raw_response, valid_ids)
+        try:
+            raw_response = call_gemini(build_relationship_prompt(cluster_claims))
+            relationship, synthesis_note = parse_relationship_response(raw_response, set(member_claim_ids))
+        except Exception as e:
+            relationship, synthesis_note = UNCLASSIFIED, f"(relationship classification unavailable: {e})"
 
     return ClusterSynthesis(
         cluster_id=cluster_id,
@@ -151,7 +164,7 @@ def synthesize_cluster(cluster_id: str, cluster_claims: list[dict]) -> ClusterSy
 
 
 def build_cross_source_themes(claims: list[dict], floor: float = CROSS_SOURCE_THEME_FLOOR,
-                              top_k: int = 10) -> list[dict]:
+                              top_k: int = THEME_TOP_K) -> list[dict]:
     """
     STEP 4 — the "distinct synthesis category".
 
@@ -165,7 +178,7 @@ def build_cross_source_themes(claims: list[dict], floor: float = CROSS_SOURCE_TH
     So "same finding, different population/region" shows up as an explicit, bounded, labeled
     connection (typically different_context) instead of being lost at a 0% merge rate.
     """
-    from knowledge.claim_clusterer import get_model, cosine_sim
+    from knowledge.claim_clusterer import embed_normalized
 
     def vid(c):
         ev = c.get("evidence") or []
@@ -174,25 +187,20 @@ def build_cross_source_themes(claims: list[dict], floor: float = CROSS_SOURCE_TH
     n = len(claims)
     if n < 2:
         return []
-    model = get_model()
-    embs = model.encode([c["claim"] for c in claims], show_progress_bar=False)
-    vids = [vid(c) for c in claims]
+    E = embed_normalized([c["claim"] for c in claims])
+    vids = np.array([vid(c) or "" for c in claims])
+    S = E @ E.T
 
     # All cross-video pairs at/above the floor, strongest first.
-    pairs = []
-    for i in range(n):
-        for j in range(i + 1, n):
-            if vids[i] != vids[j]:
-                s = cosine_sim(embs[i], embs[j])
-                if s >= floor:
-                    pairs.append((s, i, j))
-    pairs.sort(reverse=True, key=lambda x: x[0])
+    i_idx, j_idx = np.nonzero(np.triu((S >= floor) & (vids[:, None] != vids[None, :]), 1))
+    ranked = np.lexsort((j_idx, i_idx, -S[i_idx, j_idx]))
 
     themes = []
     used = set()   # keep each claim in at most one theme, so the top-K stays diverse
-    for s, i, j in pairs:
+    for k in ranked:
         if len(themes) >= top_k:
             break
+        i, j = int(i_idx[k]), int(j_idx[k])
         if i in used or j in used:
             continue
         member = [claims[i], claims[j]]
@@ -201,12 +209,12 @@ def build_cross_source_themes(claims: list[dict], floor: float = CROSS_SOURCE_TH
             raw = call_gemini(build_relationship_prompt(member))
             relationship, note = parse_relationship_response(raw, set(member_ids))
         except Exception as e:
-            relationship, note = "related", f"(relationship classification unavailable: {e})"
+            relationship, note = UNCLASSIFIED, f"(relationship classification unavailable: {e})"
         themes.append({
             "theme_id": f"theme_{len(themes):04d}",
             "member_claim_ids": member_ids,
             "videos": sorted({vids[i], vids[j]}),
-            "cosine": round(s, 3),
+            "cosine": round(float(S[i, j]), 3),
             "relationship": relationship,
             "synthesis_note": note,
         })
@@ -216,33 +224,36 @@ def build_cross_source_themes(claims: list[dict], floor: float = CROSS_SOURCE_TH
 
 
 def run_synthesis_for_workspace(workspace_id: str):
-    claims_path = Path(WORKSPACES_DIR) / workspace_id / "claims.json"
-    clusters_path = Path(WORKSPACES_DIR) / workspace_id / "clusters.json"
-
-    with open(claims_path) as f:
+    """Returns (cluster_results, themes, failed_llm_calls). Callers must not cache a run
+    with failed_llm_calls > 0: those labels are placeholders, not verdicts."""
+    ws = Path(WORKSPACES_DIR) / workspace_id
+    with open(ws / "claims.json") as f:
         claims = json.load(f)
-    with open(clusters_path) as f:
+    with open(ws / "clusters.json") as f:
         clusters = json.load(f)
+    videos_path = ws / "videos.json"
+    videos = json.loads(videos_path.read_text()) if videos_path.exists() else []
+    channel_by_video = {v["video_id"]: v.get("channel") for v in videos}
 
     claims_by_id = {c["claim_id"]: c for c in claims}
 
     results = []
     for cluster in clusters:
         cluster_claims = [claims_by_id[cid] for cid in cluster["member_claim_ids"]]
-        results.append(synthesize_cluster(cluster["cluster_id"], cluster_claims))
+        results.append(synthesize_cluster(cluster["cluster_id"], cluster_claims, channel_by_video))
 
-    out_path = Path(WORKSPACES_DIR) / workspace_id / "synthesis.json"
-    with open(out_path, "w") as f:
+    with open(ws / "synthesis.json", "w") as f:
         json.dump([asdict(r) for r in results], f, indent=2)
 
     # STEP 4: the distinct-synthesis-category layer — cross-video related claims that were
     # deliberately NOT merged still get surfaced (and labeled) here rather than lost.
     themes = build_cross_source_themes(claims)
-    themes_path = Path(WORKSPACES_DIR) / workspace_id / "cross_source_themes.json"
-    with open(themes_path, "w") as f:
+    with open(ws / "cross_source_themes.json", "w") as f:
         json.dump(themes, f, indent=2)
 
-    return results, themes
+    failed = (sum(r.relationship == UNCLASSIFIED for r in results)
+              + sum(t["relationship"] == UNCLASSIFIED for t in themes))
+    return results, themes, failed
 
 
 if __name__ == "__main__":
@@ -286,7 +297,7 @@ if __name__ == "__main__":
         # Real run against a real workspace — the derived-stats part works today,
         # the Gemini relationship part only fires once you have 2+ videos.
         workspace_id = sys.argv[1] if len(sys.argv) > 1 else "rag_research"
-        results, themes = run_synthesis_for_workspace(workspace_id)
+        results, themes, _failed = run_synthesis_for_workspace(workspace_id)
 
         single_source = [r for r in results if r.relationship == "single_source"]
         multi_source = [r for r in results if r.relationship != "single_source"]

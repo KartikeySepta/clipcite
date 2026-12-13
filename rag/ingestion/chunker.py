@@ -25,14 +25,23 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.models import Video, TranscriptChunk, Chapter
 from core.config import CHUNK_TARGET_WORDS, CHUNK_OVERLAP_WORDS, WORKSPACES_DIR
+from ingestion.loader import WORD_PATTERN, WORDS_PER_SECOND, count_words
 
-# Split on sentence-ending punctuation followed by whitespace — keeps the punctuation
-# attached to the sentence it belongs to, so we never cut mid-sentence.
-SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+# Split on sentence-ending punctuation — keeps the punctuation attached to the sentence
+# it belongs to, so we never cut mid-sentence. Latin .!? need whitespace after them (so
+# "3.5" stays whole); Chinese/Japanese 。！？ and the Hindi danda । often have none.
+SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|(?<=[。！？।])\s*")
 
 
 def split_into_sentences(text: str) -> list[str]:
     return [s.strip() for s in SENTENCE_SPLIT.split(text) if s.strip()]
+
+
+def _split_long(sentence: str, max_words: int) -> list[str]:
+    """Cut a 'sentence' longer than max_words (unpunctuated captions) at word boundaries."""
+    starts = [m.start() for m in WORD_PATTERN.finditer(sentence)]
+    bounds = [0, *starts[max_words::max_words], len(sentence)]
+    return [sentence[a:b].strip() for a, b in zip(bounds, bounds[1:])]
 
 
 def _content_hash(text: str) -> str:
@@ -50,30 +59,6 @@ def _nearest_chapter(chapters: list[Chapter], seconds: float) -> Chapter | None:
     return best
 
 
-def _estimate_sentence_times(segment, sentence_word_counts, video_duration):
-    """
-    Estimate a (start, end) time for each sentence in ONE segment by word position,
-    proportionally across that segment's known time span. For a one-sentence segment
-    this just returns the segment's own [start, end].
-    """
-    effective_end = segment.end_seconds if segment.end_seconds is not None else video_duration
-    effective_start = segment.start_seconds
-    time_span = max(effective_end - effective_start, 0.0)
-    total_words = sum(sentence_word_counts)
-
-    times = []
-    words_before = 0
-    for wc in sentence_word_counts:
-        frac_start = words_before / total_words if total_words else 0.0
-        frac_end = (words_before + wc) / total_words if total_words else 1.0
-        times.append((
-            effective_start + frac_start * time_span,
-            effective_start + frac_end * time_span,
-        ))
-        words_before += wc
-    return times
-
-
 def chunk_video(
     video: Video,
     workspace_id: str,
@@ -83,7 +68,7 @@ def chunk_video(
     """
     Turn one Video's segments into TranscriptChunks.
 
-    Sentences are collected across ALL segments into one flat stream, THEN packed into
+    Segment texts are joined into one flat stream, split into sentences, THEN packed into
     ~target_words chunks. This is deliberately segment-agnostic, because real transcripts
     come in two broken extremes:
       - one giant segment (a single 0:00 marker for the whole video), and
@@ -94,17 +79,39 @@ def chunk_video(
 
     Each sentence keeps its own estimated (start, end), so a chunk that spans multiple
     segments still gets an honest start (its first sentence) and end (its last sentence).
+
+    No chunk exceeds 2 * target_words: sentences longer than target_words are cut at word
+    boundaries, and overlap is kept under half a chunk. At the default 180 that is <= 359
+    words (~470 tokens), inside the 512-token window of the embedder and the reranker.
     """
-    # 1) Flatten every segment into timed sentence units: {"text", "words", "start", "end"}.
-    units = []
+    # 1) Join segments BEFORE splitting sentences, so a sentence that straddles a segment
+    #    boundary (Whisper cuts mid-sentence all the time) stays whole. word_times[i] is
+    #    word i's estimated start, spread evenly over its own segment's span; the extra
+    #    final entry is when the last word ends.
+    texts, word_times, seg_end = [], [], 0.0
     for segment in video.segments:
-        sentences = split_into_sentences(segment.text)
-        if not sentences:
+        n = count_words(segment.text)
+        if not n:
             continue
-        word_counts = [len(s.split()) for s in sentences]
-        times = _estimate_sentence_times(segment, word_counts, video.duration_seconds)
-        for sentence, wc, (start, end) in zip(sentences, word_counts, times):
-            units.append({"text": sentence, "words": wc, "start": start, "end": end})
+        start, seg_end = segment.start_seconds, segment.end_seconds
+        if seg_end is None:   # videos.json written before the loader set the last segment's end
+            duration = video.duration_seconds
+            seg_end = duration if duration and duration > start else start + n / WORDS_PER_SECOND
+        span = max(seg_end - start, 0.0)
+        word_times.extend(start + span * i / n for i in range(n))
+        texts.append(segment.text)
+        seg_end = start + span
+    word_times.append(seg_end)
+
+    # Timed sentence units: {"text", "words", "start", "end"}.
+    units = []
+    pos, last = 0, len(word_times) - 1
+    for sentence in split_into_sentences(" ".join(texts)):
+        for piece in _split_long(sentence, target_words):
+            wc = count_words(piece)
+            units.append({"text": piece, "words": wc,
+                          "start": word_times[min(pos, last)], "end": word_times[min(pos + wc, last)]})
+            pos += wc
 
     # 2) Greedily pack sentence units into chunks up to target_words, with sentence overlap.
     chunks = []
@@ -147,13 +154,17 @@ def chunk_video(
         if current_words >= target_words:
             flush(current)
 
-            # Carry trailing sentences (up to overlap_words) into the next chunk for context.
-            # Never carry the ENTIRE just-flushed group — that would re-emit the same chunk and
-            # stall progress when a single sentence already exceeds target_words.
+            # Carry the flushed chunk's tail into the next one, so the next chunk is a
+            # contiguous span of the transcript and a quote across the join is whole in one
+            # chunk: its last sentence (unless that is half a chunk or more, which would
+            # make the next chunk mostly a repeat), then earlier ones up to overlap_words.
+            # Never carry the ENTIRE just-flushed group — that would re-emit the same chunk
+            # and stall progress.
             overlap = []
             overlap_count = 0
-            for u in reversed(current[:-1]):
-                if overlap_count >= overlap_words:
+            for u in reversed(current[1:]):
+                limit = overlap_words if overlap else (target_words - 1) // 2
+                if overlap_count + u["words"] > limit:
                     break
                 overlap.insert(0, u)
                 overlap_count += u["words"]

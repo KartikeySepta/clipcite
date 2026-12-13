@@ -15,7 +15,8 @@ _ALLOWED_HOSTS = {
     "music.youtube.com", "youtu.be", "www.youtu.be",
 }
 
-_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+# \Z, not $: "$" also matches before a trailing newline, which let "id\n" through.
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}\Z")
 
 
 def validate_youtube_url(url: str) -> str:

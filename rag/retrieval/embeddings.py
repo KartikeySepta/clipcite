@@ -7,20 +7,24 @@ models, you change it in ONE place, not scattered across chunker/vector_store/ch
 """
 
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.config import EMBEDDING_MODEL
 
 _model = None
+_model_lock = threading.Lock()   # API request threads and the job worker can race the first load
 
 
 def get_model():
     """Load once, reuse — loading the model from disk/cache is the slow part."""
     global _model
     if _model is None:
-        from sentence_transformers import SentenceTransformer
-        _model = SentenceTransformer(EMBEDDING_MODEL)
+        with _model_lock:
+            if _model is None:
+                from sentence_transformers import SentenceTransformer
+                _model = SentenceTransformer(EMBEDDING_MODEL)
     return _model
 
 

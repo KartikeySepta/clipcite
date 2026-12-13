@@ -68,12 +68,13 @@ def compute_density(videos: list[dict], chunks: list[dict], claims: list[dict]) 
     counted_chunks: set[str] = set()
 
     for claim in claims:
+        claim_videos = set()
         for ref in claim.get("evidence") or []:
             chunk = chunk_by_id.get(ref.get("chunk_id"))
             if chunk is None:
                 continue                            # evidence we cannot verify earns nothing
             vid = chunk["video_id"]
-            claims_by_video[vid] = claims_by_video.get(vid, 0) + 1
+            claim_videos.add(vid)                   # a claim with 3 evidence refs is 1 claim
             if chunk["chunk_id"] in counted_chunks:
                 continue                            # one chunk contributes its span once
             counted_chunks.add(chunk["chunk_id"])
@@ -81,6 +82,8 @@ def compute_density(videos: list[dict], chunks: list[dict], claims: list[dict]) 
                 (float(chunk["start_seconds"]), float(chunk["end_seconds"])))
             if chunk.get("is_estimated"):
                 estimated_by_video[vid] = True
+        for vid in claim_videos:
+            claims_by_video[vid] = claims_by_video.get(vid, 0) + 1
 
     out = []
     for video in videos:

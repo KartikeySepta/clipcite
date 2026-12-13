@@ -23,13 +23,15 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from core.config import (
-    WORKSPACES_DIR, EMBEDDING_MODEL,
-    WITHIN_VIDEO_MERGE_THRESHOLD, CLAIM_CLUSTER_GRAY_ZONE_LOW,
-    CROSS_VIDEO_ADJUDICATION_FLOOR, GEMINI_MODEL,
-)
+from core.config import WORKSPACES_DIR, EMBEDDING_MODEL, CROSS_VIDEO_ADJUDICATION_FLOOR
+
+# Same-video claims at/above this cosine are auto-merged, no LLM. True duplicates from chunk
+# overlap score near 1.0; 0.87 merged distinct steps of one argument.
+SAME_VIDEO_MERGE_THRESHOLD = 0.92
 
 _model = None
+_emb_cache: dict = {}
+_emb_cache_model = None
 
 
 def get_model():
@@ -40,8 +42,23 @@ def get_model():
     return _model
 
 
-def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
-    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+def embed_normalized(texts: list[str]) -> np.ndarray:
+    """Unit-length embeddings, one row per text, so E @ E.T is every cosine at once.
+
+    Remembers the previous call's texts, so `synthesize` reuses what `cluster` computed when
+    both run in one process (cli add, the API pipeline). Only one call's worth is kept, so
+    the long-running API process does not grow with every workspace.
+    """
+    global _emb_cache, _emb_cache_model
+    model = get_model()
+    cache = _emb_cache if model is _emb_cache_model else {}
+    missing = [t for t in dict.fromkeys(texts) if t not in cache]
+    if missing:
+        E = np.asarray(model.encode(missing, show_progress_bar=False), dtype=np.float32).reshape(len(missing), -1)
+        E /= np.linalg.norm(E, axis=1, keepdims=True)
+        cache.update(zip(missing, E))
+    _emb_cache, _emb_cache_model = {t: cache[t] for t in texts}, model
+    return np.array([cache[t] for t in texts])
 
 
 def _call_gemini(prompt: str) -> str:
@@ -110,115 +127,120 @@ Return ONLY JSON, no markdown fences: {{"merge": true or false, "reason": "one s
 
 def cluster_claims(
     claims: list[dict],
-    within_threshold: float = WITHIN_VIDEO_MERGE_THRESHOLD,
-    gray_low: float = CLAIM_CLUSTER_GRAY_ZONE_LOW,
-    cross_floor: float = CROSS_VIDEO_ADJUDICATION_FLOOR,
     adjudicate: bool = False,
     context_by_claim_id: dict | None = None,
     provenance_by_claim_id: dict | None = None,
+    same_video_threshold: float = SAME_VIDEO_MERGE_THRESHOLD,
+    cross_floor: float = CROSS_VIDEO_ADJUDICATION_FLOOR,
 ):
     """
-    Greedy clustering with a SPLIT merge policy (Step 2): within-video vs cross-video are
-    treated differently, decided by whether the incoming claim's video is already present in
-    the best-matching cluster.
+    Complete-link clustering with union-find. The result depends only on the SET of claims,
+    never on their order: claims are put in claim_id order first and candidate pairs are
+    processed strongest-first with index tie-breaks.
 
-    WITHIN-VIDEO (unchanged):
-      - cosine >= within_threshold (0.87)         -> auto-merge
-      - gray_low (0.80) <= cosine < within_threshold and adjudicate -> LLM decides
-      - otherwise                                  -> new cluster
+    A merge of two groups happens only if EVERY pair in the merged group is approved, so a
+    chain A~B~C never pulls in A and C when A and C are not alike:
+      - same-video pair:  approved iff cosine >= same_video_threshold (no LLM)
+      - cross-video pair: approved iff cosine >= cross_floor AND the LLM says merge for
+                          THAT pair (asked once per pair; never inherited from another pair)
 
-    CROSS-VIDEO (new):
-      - NO auto-merge at ANY score. Cosine is only a pre-filter.
-      - cosine >= cross_floor (0.75) and adjudicate -> LLM decides (merge only if it says yes)
-      - cosine < cross_floor                        -> split automatically, no call
+    Pass 1 joins same-video duplicates. Pass 2 (only with adjudicate=True) tries each claim's
+    single most similar other-video claim, which keeps LLM calls near one per claim.
 
-    Returns (cluster_assignments, cluster_summaries, stats) where stats counts adjudication
-    calls split by within/cross so the cost of the wider cross-video scope is visible.
+    Returns (cluster_assignments, cluster_summaries, stats) in the caller's claim order.
     """
-    model = get_model()
-    texts = [c["claim"] for c in claims]
-    embeddings = model.encode(texts, show_progress_bar=False)
     context_by_claim_id = context_by_claim_id or {}
     provenance_by_claim_id = provenance_by_claim_id or {}
+    stats = {"within_auto_merges": 0, "cross_adjudications": 0, "cross_merges": 0,
+             "adjudication_errors": 0}   # errors are LLM/infra failures, NOT no-merge verdicts
+    if not claims:
+        return [], [], stats
 
-    def video_of(idx):
-        cid = claims[idx]["claim_id"]
-        return provenance_by_claim_id.get(cid) or claims[idx].get("video_id")
+    order = sorted(range(len(claims)), key=lambda i: (claims[i]["claim_id"], claims[i]["claim"]))
+    cl = [claims[i] for i in order]
+    n = len(cl)
+    vids = np.array([provenance_by_claim_id.get(c["claim_id"]) or c.get("video_id") or ""
+                     for c in cl])
+    E = embed_normalized([c["claim"] for c in cl])
+    S = E @ E.T
+    same = vids[:, None] == vids[None, :]
 
-    clusters = []  # each: {"cluster_id", "member_indices", "centroid", "rep_index", "videos": set}
-    assignments = [None] * len(claims)
-    stats = {
-        "within_auto_merges": 0,
-        "within_adjudications": 0,
-        "cross_adjudications": 0,
-        "cross_merges": 0,
-        "adjudication_errors": 0,   # LLM/infra failures — NOT genuine no-merge verdicts
-    }
+    parent = list(range(n))
+    members = {i: [i] for i in range(n)}
 
-    for i, emb in enumerate(embeddings):
-        best_cluster = None
-        best_sim = -1.0
-        for cluster in clusters:
-            sim = cosine_sim(emb, cluster["centroid"])
-            if sim > best_sim:
-                best_sim = sim
-                best_cluster = cluster
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
 
-        should_merge = False
-        if best_cluster is not None:
-            rep = best_cluster["rep_index"]
-            is_within = video_of(i) in best_cluster["videos"]
+    def union(ra, rb):
+        if rb < ra:
+            ra, rb = rb, ra
+        parent[rb] = ra
+        members[ra].extend(members.pop(rb))
 
-            if is_within:
-                if best_sim >= within_threshold:
-                    should_merge = True
-                    stats["within_auto_merges"] += 1
-                elif best_sim >= gray_low and adjudicate:
-                    stats["within_adjudications"] += 1
-                    merge, _reason, errored = adjudicate_merge(
-                        claims[i]["claim"], claims[rep]["claim"],
-                        context_by_claim_id.get(claims[i]["claim_id"], ""),
-                        context_by_claim_id.get(claims[rep]["claim_id"], ""),
-                    )
-                    if errored:
-                        stats["adjudication_errors"] += 1   # infra failure, not a real verdict
-                    should_merge = merge
-            else:
-                # CROSS-VIDEO: never auto-merge; adjudicate everything at/above the floor.
-                if best_sim >= cross_floor and adjudicate:
-                    stats["cross_adjudications"] += 1
-                    merge, _reason, errored = adjudicate_merge(
-                        claims[i]["claim"], claims[rep]["claim"],
-                        context_by_claim_id.get(claims[i]["claim_id"], ""),
-                        context_by_claim_id.get(claims[rep]["claim_id"], ""),
-                    )
-                    if errored:
-                        stats["adjudication_errors"] += 1   # infra failure, not a real verdict
-                    should_merge = merge
-                    if merge:
-                        stats["cross_merges"] += 1
+    verdicts = {}
 
-        if should_merge:
-            best_cluster["member_indices"].append(i)
-            n = len(best_cluster["member_indices"])
-            # running average centroid — keeps the cluster's "center of meaning" updated
-            best_cluster["centroid"] = (best_cluster["centroid"] * (n - 1) + emb) / n
-            best_cluster["videos"].add(video_of(i))
-            assignments[i] = best_cluster["cluster_id"]
-        else:
-            cluster_id = f"cluster_{len(clusters):04d}"
-            clusters.append({
-                "cluster_id": cluster_id, "member_indices": [i], "centroid": emb,
-                "rep_index": i, "videos": {video_of(i)},
-            })
-            assignments[i] = cluster_id
+    def llm_approves(i, j):
+        key = (min(i, j), max(i, j))
+        if key not in verdicts:
+            stats["cross_adjudications"] += 1
+            merge, _reason, errored = adjudicate_merge(
+                cl[i]["claim"], cl[j]["claim"],
+                context_by_claim_id.get(cl[i]["claim_id"], ""),
+                context_by_claim_id.get(cl[j]["claim_id"], ""),
+            )
+            stats["adjudication_errors"] += errored
+            verdicts[key] = merge
+        return verdicts[key]
 
+    def try_merge(i, j, ask_llm):
+        ra, rb = find(i), find(j)
+        if ra == rb:
+            return False
+        ga, gb = members[ra], members[rb]
+        sub = S[np.ix_(ga, gb)]
+        sv = same[np.ix_(ga, gb)]
+        if (sub[sv] < same_video_threshold).any() or (sub[~sv] < cross_floor).any():
+            return False
+        if (~sv).any():
+            if not ask_llm:
+                return False
+            # Strongest pairs first: a "no" there stops before spending calls on the rest.
+            for x, y in sorted(np.argwhere(~sv).tolist(), key=lambda p: (-sub[p[0], p[1]], p[0], p[1])):
+                if not llm_approves(ga[x], gb[y]):
+                    return False
+        union(ra, rb)
+        return True
+
+    def strongest_first(pairs):
+        return sorted(pairs, key=lambda p: (-S[p[0], p[1]], p[0], p[1]))
+
+    same_pairs = np.argwhere(np.triu(same & (S >= same_video_threshold), 1)).tolist()
+    for i, j in strongest_first(same_pairs):
+        stats["within_auto_merges"] += try_merge(i, j, ask_llm=False)
+
+    if adjudicate:
+        cross_S = np.where(same, -np.inf, S)
+        best = cross_S.argmax(axis=1)
+        cross_pairs = {(min(i, int(j)), max(i, int(j))) for i, j in enumerate(best)
+                       if cross_S[i, j] >= cross_floor}
+        for i, j in strongest_first(cross_pairs):
+            stats["cross_merges"] += try_merge(i, j, ask_llm=True)
+
+    # Cluster ids follow claim_id order, so they are stable across input orders too.
+    cluster_of_root = {}
+    for i in range(n):
+        cluster_of_root.setdefault(find(i), f"cluster_{len(cluster_of_root):04d}")
+    assignments = [None] * n
+    for pos, i in enumerate(order):
+        assignments[i] = cluster_of_root[find(pos)]
     cluster_summaries = [
-        {"cluster_id": c["cluster_id"], "size": len(c["member_indices"]),
-         "member_claim_ids": [claims[idx]["claim_id"] for idx in c["member_indices"]]}
-        for c in clusters
+        {"cluster_id": cid, "size": len(members[root]),
+         "member_claim_ids": [cl[m]["claim_id"] for m in sorted(members[root])]}
+        for root, cid in cluster_of_root.items()
     ]
-
     return assignments, cluster_summaries, stats
 
 
@@ -269,7 +291,7 @@ if __name__ == "__main__":
 
     print(f"{len(claims)} claims -> {len(clusters)} clusters")
     print(f"({len(multi_member_clusters)} clusters have more than 1 member — real grouping happened)")
-    print(f"adjudications: within={stats['within_adjudications']} cross={stats['cross_adjudications']} "
+    print(f"adjudications: cross={stats['cross_adjudications']} "
           f"| cross-merges kept={stats['cross_merges']}\n")
 
     for c in sorted(multi_member_clusters, key=lambda x: -x["size"]):

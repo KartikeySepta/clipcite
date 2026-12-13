@@ -1,4 +1,4 @@
-"""answergate — ask a question across videos, get the clips that answer it.
+"""clipcite — ask a question across videos, get the clips that answer it.
 
 CLI-first. See pyproject.toml for why there is no stable library API yet.
 """

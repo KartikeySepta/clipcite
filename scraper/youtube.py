@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 from dotenv import load_dotenv
 from typing import Any
 
@@ -19,26 +20,35 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
 
 
-def extract_audio_and_metadata(video_url: str, output_name: str = "temp_stream") -> tuple[str, dict[str, Any]]:
-    """Download the audio stream and extract expanded YouTube metadata."""
+def extract_audio_and_metadata(
+    video_url: str, output_dir: str, audio_format: str = "bestaudio/best",
+) -> tuple[str, dict[str, Any]]:
+    """Download the audio stream into output_dir and extract expanded YouTube metadata."""
     print(f"📡 Extracting audio and expanded metadata from: {video_url}")
     ydl_opts = {
-        "format": "bestaudio/best",
+        "format": audio_format,
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
             "preferredquality": "128",
         }],
-        "outtmpl": output_name,
+        # A fresh directory per call, never resuming or reusing a file: with a fixed
+        # "temp_stream" name, yt-dlp saw a leftover from a failed run as "already
+        # downloaded" and that audio was transcribed as the NEXT video.
+        "outtmpl": os.path.join(output_dir, "audio.%(ext)s"),
+        "overwrites": True,
+        "continuedl": False,
         "quiet": True,
         "no_warnings": True,
+        "extractor_args": {"youtube": {"player_client": ["android_vr", "visionos", "web"]}},
+        "js_runtimes": {"deno": {}},
     }
 
     with YoutubeDL(ydl_opts) as ydl:
         # extract_info with download=True gets the metadata dict AND triggers the download
         info = ydl.extract_info(video_url, download=True)
 
-    expected_file = f"{output_name}.mp3"
+    expected_file = os.path.join(output_dir, "audio.mp3")
     if not os.path.exists(expected_file):
         raise FileNotFoundError("Audio extraction failed. Check your FFmpeg path configuration.")
 
@@ -77,18 +87,25 @@ def run_cloud_transcription(audio_path: str) -> str:
     print("📤 Uploading audio payload to Google temporary cloud storage...")
     uploaded_file = client.files.upload(file=audio_path)
 
-    print("🤖 Processing speech-to-text with Gemini Flash...")
-    prompt = (
-        "Transcribe this audio clip with complete detail. Provide timestamps in format [MM:SS] "
-        "and intelligently separate dialogue whenever different speakers talk."
-    )
+    try:
+        print("🤖 Processing speech-to-text with Gemini Flash...")
+        prompt = (
+            "Transcribe this audio clip with complete detail. Provide timestamps in format [MM:SS] "
+            "and intelligently separate dialogue whenever different speakers talk."
+        )
 
-    response = client.models.generate_content(
-    model=GEMINI_MODEL,
-    contents=[prompt, uploaded_file],)
-
-    print("🧹 Cleaning up remote cloud storage file...")
-    client.files.delete(name=uploaded_file.name)
+        response = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=[prompt, uploaded_file],
+        )
+    finally:
+        print("🧹 Cleaning up remote cloud storage file...")
+        try:
+            client.files.delete(name=uploaded_file.name)
+        except Exception as e:
+            # Don't hide the real error or throw away a good transcript over cleanup;
+            # Gemini expires uploads on its own after 48 hours.
+            print(f"⚠️ Could not delete uploaded file {uploaded_file.name}: {e}")
     return response.text
 
 
@@ -105,7 +122,8 @@ def run_local_transcription(audio_path: str, model_size: str) -> str:
         model = WhisperModel(model_size, device="cpu", compute_type="int8")
 
     print("🎙️ Processing speech local matrices...")
-    segments, info = model.transcribe(audio_path, beam_size=5)
+    # vad_filter skips silence/music, where Whisper otherwise hallucinates text.
+    segments, info = model.transcribe(audio_path, beam_size=5, vad_filter=True)
 
     formatted_lines = []
     for segment in segments:
@@ -146,20 +164,27 @@ def process_video(
     output: str | None = None,
 ) -> dict[str, Any]:
     """Run the complete YouTube metadata and transcription workflow."""
-    local_audio_file = None
-
     # Validate up front so a stray file path or non-YouTube link fails with a
     # clear message instead of a yt-dlp stack trace.
     from security import validate_youtube_url
     url = validate_youtube_url(url)
 
-    try:
-        local_audio_file, video_metadata = extract_audio_and_metadata(url)
+    # Whisper does fine on low-bitrate speech, so the local engine downloads less.
+    audio_format = "bestaudio[abr<=64]/bestaudio/best" if engine == "local" else "bestaudio/best"
 
-        if engine == "cloud":
-            transcript_text = run_cloud_transcription(local_audio_file)
-        else:
-            transcript_text = run_local_transcription(local_audio_file, model)
+    try:
+        # Deleted on exit, success or failure, so no audio outlives this call.
+        with tempfile.TemporaryDirectory(prefix="yt-audio-") as tmp_dir:
+            local_audio_file, video_metadata = extract_audio_and_metadata(url, tmp_dir, audio_format)
+
+            if engine == "cloud":
+                transcript_text = run_cloud_transcription(local_audio_file)
+            else:
+                transcript_text = run_local_transcription(local_audio_file, model)
+
+        # Fail (non-zero exit) rather than save a video with no transcript as a success.
+        if not transcript_text or not transcript_text.strip():
+            raise RuntimeError("Transcription came back empty")
 
         final_payload = {
             "metadata": video_metadata,
@@ -174,11 +199,6 @@ def process_video(
     except Exception as e:
         print(f"💥 Pipeline Execution Failed: {e}")
         raise
-
-    finally:
-        if local_audio_file and os.path.exists(local_audio_file):
-            os.remove(local_audio_file)
-            print("✨ System clean.")
 
 
 # ==========================================

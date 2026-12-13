@@ -27,17 +27,8 @@ VECTOR_TOP_K = 25
 BM25_TOP_K = 25
 RERANK_KEEP_TOP = 8
 
-# Claim clustering (Step 11)
-# --- WITHIN-VIDEO policy (unchanged): auto-merge at/above the ceiling, adjudicate the gray zone.
-WITHIN_VIDEO_MERGE_THRESHOLD = 0.87   # within-video cosine >= this = auto-merge (same cluster)
-# NOTE: raised from 0.82 after real testing showed 0.82 over-merged distinct-but-related
-# claims (e.g. 4 different RAG pipeline steps lumped as "one idea"). True duplicates from
-# chunk overlap have near-1.0 similarity, so they stay merged even at this higher bar.
-CLAIM_CLUSTER_SIMILARITY_THRESHOLD = WITHIN_VIDEO_MERGE_THRESHOLD  # back-compat alias
-
-# Within-video gray zone: pairs in [LOW, THRESHOLD) are ambiguous — too high to confidently
-# separate, too low to confidently merge. An LLM adjudicator decides these case-by-case.
-CLAIM_CLUSTER_GRAY_ZONE_LOW = 0.80
+# Claim clustering: same-video merges use SAME_VIDEO_MERGE_THRESHOLD in
+# knowledge/claim_clusterer.py (union-find, complete-link, order-independent).
 
 # --- CROSS-VIDEO policy (Step 2): NO auto-merge at ANY score. Cosine is only a cheap
 # pre-filter — any cross-video pair with cosine >= this floor goes to the adjudicator;

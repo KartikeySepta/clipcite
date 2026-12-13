@@ -28,11 +28,14 @@ Design decisions and why:
     progress text for free, and the terminal still shows it too.
 """
 
+import dataclasses
 import io
 import json
+import logging
 import os
 import queue
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -54,6 +57,8 @@ TERMINAL_STATES = {DONE, FAILED, CANCELLED, INTERRUPTED}
 # Keep finished jobs around this long so a frontend can still read the result.
 JOB_RETENTION_SECONDS = 24 * 3600
 MAX_LOG_LINES = 400
+
+log = logging.getLogger(__name__)
 
 
 class JobCancelled(Exception):
@@ -127,7 +132,9 @@ class Job:
         d = {
             "job_id": self.id,
             "kind": self.kind,
-            "params": self.params,
+            # Params starting with "_" stay in memory only: they can be large (pasted
+            # text) and must not land in jobs.json or GET /jobs.
+            "params": {k: v for k, v in self.params.items() if not k.startswith("_")},
             "status": self.status,
             "steps": self.steps,
             "step_index": self.step_index,
@@ -167,7 +174,6 @@ class _ThreadRoutedStdout(io.TextIOBase):
 
     def __init__(self, real):
         self._real = real
-        self._buffers: dict[int, str] = {}
 
     def write(self, s: str) -> int:
         try:
@@ -181,8 +187,7 @@ class _ThreadRoutedStdout(io.TextIOBase):
 
         # Accumulate and emit whole lines. \r is treated as a line end so
         # yt-dlp/tqdm style progress updates still land in the log.
-        tid = threading.get_ident()
-        buf = self._buffers.get(tid, "") + s
+        buf = getattr(_current_job, "partial", "") + s
         while True:
             positions = [i for i in (buf.find("\n"), buf.find("\r")) if i != -1]
             if not positions:
@@ -191,7 +196,7 @@ class _ThreadRoutedStdout(io.TextIOBase):
             line, buf = buf[:idx], buf[idx + 1:]
             if line.strip():
                 job.log_line(line)
-        self._buffers[tid] = buf[-4096:]   # bound the partial-line buffer
+        _current_job.partial = buf[-4096:]   # bound the partial-line buffer
         return len(s)
 
     def flush(self) -> None:
@@ -239,6 +244,11 @@ class _capture_into:
             sys.stdout.flush()
         except Exception:
             pass
+        # An unterminated last print belongs to this job, not to the next one.
+        leftover = getattr(_current_job, "partial", "")
+        if leftover.strip():
+            self._job.log_line(leftover)
+        _current_job.partial = ""
         _current_job.job = None
         return False
 
@@ -251,6 +261,9 @@ class JobStore:
     def __init__(self, snapshot_path: Path | None = None):
         self._jobs: dict[str, Job] = {}
         self._lock = threading.RLock()
+        # Serialises snapshot writes, so an older payload can never land after a newer
+        # one. Always taken before self._lock, never while holding it.
+        self._write_lock = threading.RLock()
         self._queue: queue.Queue[str] = queue.Queue()
         self._fns: dict[str, Callable[[Job], dict[str, Any]]] = {}
         self._worker: threading.Thread | None = None
@@ -259,47 +272,68 @@ class JobStore:
 
     # ── snapshot persistence ──
 
-    def _snapshot(self) -> None:
-        """Write all jobs to disk atomically (temp file + rename)."""
-        if not self._snapshot_path:
+    def _snapshot(self, override: Job | None = None) -> None:
+        """Write all jobs to disk atomically. `override` replaces its stored job in the file."""
+        path = self._snapshot_path
+        if not path:
             return
-        try:
-            with self._lock:   # RLock: safe to call from inside a locked section
-                payload = [j.to_dict(include_log=False) for j in self._jobs.values()]
-            self._snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._snapshot_path.with_suffix(".tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            os.replace(tmp, self._snapshot_path)   # atomic on POSIX
-        except Exception:
-            pass  # never let bookkeeping break a running pipeline
+        with self._write_lock:
+            with self._lock:
+                jobs = dict(self._jobs)
+                if override is not None:
+                    jobs[override.id] = override
+                payload = [j.to_dict(include_log=False) for j in jobs.values()]
+            tmp = None
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+                os.replace(tmp, path)   # atomic on POSIX
+            except Exception as e:
+                # Never let bookkeeping break a running pipeline.
+                log.warning("could not write job snapshot %s: %s", path, e)
+                if tmp and os.path.exists(tmp):
+                    os.unlink(tmp)
 
     def load_snapshot(self) -> None:
         """Restore past jobs; anything left mid-flight becomes `interrupted`."""
         if self._loaded or not self._snapshot_path or not self._snapshot_path.exists():
             self._loaded = True
             return
+        path = self._snapshot_path
+        now = time.time()
         try:
-            with open(self._snapshot_path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 rows = json.load(f)
-            with self._lock:
-                for r in rows:
-                    status = r.get("status", INTERRUPTED)
-                    if status in (QUEUED, RUNNING):
-                        status = INTERRUPTED
-                    job = Job(
-                        id=r["job_id"], kind=r.get("kind", "?"), params=r.get("params", {}),
-                        steps=r.get("steps", []), status=status,
-                        step_index=r.get("step_index", 0), current_step=r.get("current_step"),
-                        created_at=r.get("created_at", time.time()),
-                        started_at=r.get("started_at"), finished_at=r.get("finished_at"),
-                        error=r.get("error") or ("Server restarted while this job was in flight."
-                                                 if status == INTERRUPTED else None),
-                        result=r.get("result"),
-                    )
-                    self._jobs[job.id] = job
-        except Exception:
-            pass
+            jobs = []
+            for r in rows:
+                status = r.get("status", INTERRUPTED)
+                if status in (QUEUED, RUNNING):
+                    status = INTERRUPTED
+                jobs.append(Job(
+                    id=r["job_id"], kind=r.get("kind", "?"), params=r.get("params", {}),
+                    steps=r.get("steps", []), status=status,
+                    step_index=r.get("step_index", 0), current_step=r.get("current_step"),
+                    created_at=r.get("created_at", now),
+                    started_at=r.get("started_at"),
+                    finished_at=r.get("finished_at") or (now if status == INTERRUPTED else None),
+                    error=r.get("error") or ("Server restarted while this job was in flight."
+                                             if status == INTERRUPTED else None),
+                    result=r.get("result"),
+                ))
+        except Exception as e:
+            # Set the unreadable file aside rather than let the next write replace it.
+            corrupt = path.with_name(path.name + ".corrupt")
+            log.warning("job history %s is unreadable (%s); moved it to %s", path, e, corrupt)
+            try:
+                os.replace(path, corrupt)
+            except OSError:
+                self._snapshot_path = None   # could not move it: stop writing over it
+            jobs = []
+        with self._lock:
+            for job in jobs:
+                self._jobs[job.id] = job
         self._loaded = True
 
     def _touch(self, job: Job) -> None:
@@ -312,13 +346,22 @@ class JobStore:
         self._fns[kind] = fn
 
     def submit(self, kind: str, params: dict[str, Any], steps: list[str]) -> Job:
-        """Create a job, put it on the queue, and return it immediately."""
+        """
+        Create a job, put it on the queue, and return it immediately.
+
+        If an identical job (same kind and params) is still queued or running, that job
+        is returned instead, so a double-click or client retry does not run it twice.
+        """
         if kind not in self._fns:
             raise KeyError(f"No handler registered for job kind '{kind}'")
 
-        job = Job(id=uuid.uuid4().hex[:12], kind=kind, params=params, steps=steps, _owner=self)
         with self._lock:
+            for j in self._jobs.values():
+                if (j.kind == kind and j.params == params
+                        and j.status in (QUEUED, RUNNING) and not j._cancel):
+                    return j
             self._prune_locked()
+            job = Job(id=uuid.uuid4().hex[:12], kind=kind, params=params, steps=steps, _owner=self)
             self._jobs[job.id] = job
         self._queue.put(job.id)
         self._ensure_worker()
@@ -337,7 +380,9 @@ class JobStore:
         return jobs[:limit]
 
     def queue_depth(self) -> int:
-        return self._queue.qsize()
+        """Jobs waiting to run. Not the queue's size: cancelled ids stay in it until skipped."""
+        with self._lock:
+            return sum(1 for j in self._jobs.values() if j.status == QUEUED)
 
     def cancel(self, job_id: str) -> bool:
         """Cancel a queued job outright, or ask a running job to stop at the next step."""
@@ -351,6 +396,23 @@ class JobStore:
                 job.finished_at = time.time()
         self._snapshot()
         return True
+
+    def remove_for_workspace(self, workspace_id: str) -> int | None:
+        """
+        Drop every job for a workspace; queued ones never run (the worker skips ids it
+        no longer knows). Returns None and removes nothing if one is running, since
+        deleting the workspace would pull its files out from under the pipeline.
+        """
+        with self._lock:
+            mine = [jid for jid, j in self._jobs.items()
+                    if j.params.get("workspace_id") == workspace_id]
+            if any(self._jobs[jid].status == RUNNING for jid in mine):
+                return None
+            for jid in mine:
+                del self._jobs[jid]
+        if mine:
+            self._snapshot()
+        return len(mine)
 
     def _prune_locked(self) -> None:
         """Drop finished jobs older than the retention window."""
@@ -382,11 +444,11 @@ class JobStore:
                 self._queue.task_done()
 
     def _run_one(self, job_id: str) -> None:
-        job = self.get(job_id)
-        if job is None or job.status in TERMINAL_STATES:
-            return  # cancelled while queued
-
+        # Check-and-set under one lock, so a cancel cannot be overwritten by RUNNING.
         with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.status != QUEUED:
+                return  # cancelled or removed while queued
             job.status = RUNNING
             job.started_at = time.time()
         self._snapshot()
@@ -402,18 +464,19 @@ class JobStore:
             status, error = FAILED, f"{type(e).__name__}: {e}"
             job.log_line(f"ERROR: {error}")
 
-        # Publish the terminal state and persist it together, so an observer
-        # reading the snapshot can never see a job that finished in memory but
-        # is still recorded as running on disk.
-        with self._lock:
-            job.status = status
-            job.error = error
-            job.finished_at = time.time()
-            if status == DONE:
-                job.result = result
-                job.step_index = len(job.steps)
-                job.current_step = None
-            self._snapshot()
+        if status == DONE and job._cancel:
+            job.log_line("Cancel arrived after the last step had started; the job completed.")
+
+        final: dict[str, Any] = {"status": status, "error": error, "finished_at": time.time()}
+        if status == DONE:
+            final.update(result=result, step_index=len(job.steps), current_step=None)
+        # Persist the terminal state before publishing it, so an observer can never
+        # see a job finished in memory that is still recorded as running on disk.
+        with self._write_lock:
+            self._snapshot(override=dataclasses.replace(job, **final))
+            with self._lock:
+                for k, v in final.items():
+                    setattr(job, k, v)
 
 
 # ─── MODULE SINGLETON ──────────────────────────────────────────────────────────

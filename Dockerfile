@@ -1,12 +1,10 @@
 # Use a stable official Python slim image
 FROM python:3.11-slim
 
-# Install system dependencies:
-# - ffmpeg is strictly required by yt-dlp to extract audio
-# - build-essential is useful for compiling any native python modules
+# ffmpeg is strictly required by yt-dlp to extract audio. No compiler: every
+# dependency ships prebuilt wheels for this image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
-    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 # Set working directory
@@ -15,10 +13,12 @@ WORKDIR /app
 # Copy global requirements file first to utilize Docker layer caching
 COPY requirements.txt .
 
-# Install dependencies (includes FastAPI, uvicorn, qdrant-client, faster-whisper, etc.)
-RUN pip install --no-cache-dir -r requirements.txt
+# Install dependencies (includes FastAPI, uvicorn, qdrant-client, faster-whisper, etc.),
+# minus the test-only ones at the end of requirements.txt.
+RUN grep -vE '^(pytest|httpx)\b' requirements.txt > /tmp/requirements.txt \
+    && pip install --no-cache-dir -r /tmp/requirements.txt
 
-# Copy the entire workspace into the container
+# Copy the workspace into the container (.dockerignore keeps out secrets and data)
 COPY . .
 
 # Expose default ports for both APIs:

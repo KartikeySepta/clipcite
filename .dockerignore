@@ -1,0 +1,11 @@
+# Secrets and local data must never be baked into the image.
+.env
+.env.*
+data/
+rag/data/
+scraper/temp_stream*
+.git
+.venv
+**/node_modules
+build/
+**/*.egg-info

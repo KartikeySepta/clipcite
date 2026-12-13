@@ -363,10 +363,11 @@ def test_estimated_loses_only_on_an_exact_score_tie():
 
 def test_mentioned_but_not_answering_video_counts_as_skipped():
     result = _run(GATE_TWO_ANSWERS)
-    # v3 only mentions; v4 never retrieved. Both are skippable.
-    assert result["skipped"]["video_count"] == 2
-    assert sorted(result["skipped"]["video_ids"]) == ["v3", "v4"]
-    assert result["skipped"]["total_seconds"] == 2100
+    # v3 was judged and only mentions, so it is skippable. v4 was never retrieved, so the
+    # gate never saw it: that is "not checked", not "skippable".
+    assert result["skipped"]["video_ids"] == ["v3"]
+    assert result["skipped"]["total_seconds"] == 900
+    assert result["not_checked"]["video_ids"] == ["v4"]
 
 
 def test_uses_two_llm_calls_when_there_are_multiple_clips():
@@ -397,7 +398,7 @@ def test_no_clips_when_nothing_answers():
     ]})
     result = _run(gate)
     assert result["clips"] == []
-    assert result["skipped"]["video_count"] == 4
+    assert result["skipped"]["video_count"] == 3   # v4 was never retrieved, so not checked
 
 
 def test_gate_infra_failure_is_reported_not_silently_empty():
@@ -580,7 +581,7 @@ def test_conflict_failure_still_allows_the_skip_report():
         load_videos_fn=lambda w: ALL_VIDEOS,
     )
     assert result["gate_ran"] is True
-    assert result["skipped"]["video_count"] == 2
+    assert result["skipped"]["video_count"] == 1   # v3; v4 is not checked
     assert result["errors"]
 
 
@@ -676,10 +677,15 @@ def test_a_span_contained_in_a_kept_span_is_also_deduped():
 
 
 def test_dedupe_frees_slots_for_genuinely_different_answers():
-    """Dedupe runs before the cap, so duplicates never consume the 5-clip budget."""
+    """Dedupe runs before the cap, so duplicates never consume the 5-clip budget.
+
+    Duplicates are clips of the SAME video whose time ranges overlap (chunk overlap).
+    """
     from core.config import CLIP_MAX_RETURNED
-    chunks = [{"chunk_id": f"c{i}", "video_id": f"v{i}", "video_title": "T", "channel": "@X",
-               "start_seconds": 10.0, "end_seconds": 70.0, "is_estimated": False,
+    chunks = [{"chunk_id": f"c{i}", "video_id": "v0", "video_title": "T", "channel": "@X",
+               "start_seconds": (10.0 + 5 * i) if i < 4 else 1000.0 * i,
+               "end_seconds": (70.0 + 5 * i) if i < 4 else 1000.0 * i + 60,
+               "is_estimated": False,
                "rerank_score": 1.0 - i / 100,
                "text": ("same answer here" if i < 4 else f"distinct answer {i}")}
               for i in range(CLIP_MAX_RETURNED + 4)]

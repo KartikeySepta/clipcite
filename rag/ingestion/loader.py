@@ -24,13 +24,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.models import Video, TranscriptSegment, Chapter
 from core.config import WORKSPACES_DIR
 
-# Matches "[12:43]" or "[1:12:43]" (hours optional), followed by an optional "Speaker N:" label
+# Matches "[12:43]", "[100:00]" or "[1:12:43]" (hours optional; Gemini writes long videos
+# as 3-digit minutes), followed by an optional "Speaker N:" label
 TIMESTAMP_PATTERN = re.compile(
-    r"\[(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\]\s*(?:(Speaker \d+):)?\s*"
+    r"\[(?:(\d{1,2}):)?(\d{1,3}):(\d{2})\]\s*(?:(Speaker \d+):)?\s*"
 )
+
+# Speech is ~110-200 wpm and never sustained above ~300, so 2.5 words/s is a fair
+# estimate of how long N words take to say, and anything faster means bad timestamps.
+WORDS_PER_SECOND = 2.5
+MAX_PLAUSIBLE_WPM = 300
+
+# A "word" is a run of non-space characters, or one Chinese/Japanese character: those
+# scripts put no spaces between words, so a whitespace count calls a paragraph one word.
+_CJK = "\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff"
+WORD_PATTERN = re.compile(f"[{_CJK}]|[^\\s{_CJK}]+")
+
 
 # Matches chapter lines in a description, e.g. "12:51 Claude writes my blogs (with images)"
 CHAPTER_PATTERN = re.compile(r"^(?:(\d{1,2}):)?(\d{1,2}):(\d{2})\s+(.+)$", re.MULTILINE)
+
+
+def count_words(text: str) -> int:
+    return len(WORD_PATTERN.findall(text))
 
 
 def _timestamp_to_seconds(hours: str, minutes: str, seconds: str) -> float:
@@ -56,16 +72,18 @@ def extract_chapters(description: str) -> list[Chapter]:
     return chapters
 
 
-def parse_transcript(raw_transcript: str) -> list[TranscriptSegment]:
+def parse_transcript(raw_transcript: str, duration_seconds: float | None = None,
+                     video_id: str = "") -> list[TranscriptSegment]:
     """Split the raw transcript string into segments at each [MM:SS] marker."""
     matches = list(TIMESTAMP_PATTERN.finditer(raw_transcript))
 
+    segments = []
     if not matches:
         # Fallback: no timestamp markers found at all — treat the whole thing as one segment.
         # This shouldn't happen with this scraper's format, but don't crash silently on bad data.
-        return [TranscriptSegment(start_seconds=0.0, end_seconds=None, speaker=None, text=raw_transcript.strip())]
+        segments.append(TranscriptSegment(start_seconds=0.0, end_seconds=None, speaker=None,
+                                          text=raw_transcript.strip()))
 
-    segments = []
     for i, m in enumerate(matches):
         start_seconds = _timestamp_to_seconds(m.group(1), m.group(2), m.group(3))
         speaker = m.group(4)
@@ -84,10 +102,37 @@ def parse_transcript(raw_transcript: str) -> list[TranscriptSegment]:
             text=text,
         ))
 
+    # Gemini sometimes writes a stamp earlier than the one before it. Clamp so time only
+    # moves forward; otherwise the earlier segment gets a negative span.
+    backwards = 0
+    for prev, seg in zip(segments, segments[1:]):
+        if seg.start_seconds < prev.start_seconds:
+            backwards += 1
+            seg.start_seconds = prev.start_seconds
+
     # Now that we have all segments in order, set each one's end_seconds
     # to the next segment's start_seconds.
     for i in range(len(segments) - 1):
         segments[i].end_seconds = segments[i + 1].start_seconds
+
+    # The last segment has no next marker. Stretching it to the video's full duration
+    # smears its few words over any outro, so end it when its words would be said.
+    if segments:
+        last = segments[-1]
+        end = last.start_seconds + count_words(last.text) / WORDS_PER_SECOND
+        if duration_seconds and duration_seconds > last.start_seconds:
+            end = min(end, duration_seconds)
+        last.end_seconds = end
+
+    too_fast = sum(
+        1 for seg in segments
+        if seg.end_seconds > seg.start_seconds
+        and count_words(seg.text) * 60 / (seg.end_seconds - seg.start_seconds) > MAX_PLAUSIBLE_WPM
+    )
+    if backwards or too_fast:
+        print(f"WARNING: video {video_id}: {backwards} timestamp(s) went backwards (clamped), "
+              f"{too_fast}/{len(segments)} segment(s) faster than {MAX_PLAUSIBLE_WPM} wpm. "
+              f"Chunk times for this video may be off.")
 
     return segments
 
@@ -109,7 +154,7 @@ def load_videos(path: str) -> list[Video]:
             print(f"WARNING: video {meta.get('video_id')} has no transcript, skipping")
             continue
 
-        segments = parse_transcript(raw_transcript)
+        segments = parse_transcript(raw_transcript, meta.get("duration_seconds"), meta.get("video_id", ""))
         chapters = extract_chapters(meta.get("description", ""))
 
         if len(segments) == 1 and not chapters:
@@ -126,7 +171,9 @@ def load_videos(path: str) -> list[Video]:
             channel=meta.get("channel", ""),
             channel_url=meta.get("channel_url", ""),
             upload_date=meta.get("upload_date", ""),
-            duration_seconds=meta.get("duration_seconds", 0),
+            # yt-dlp reports duration=None for some live/premiere videos; fall back to
+            # where the speech ends.
+            duration_seconds=meta.get("duration_seconds") or (round(segments[-1].end_seconds) if segments else 0),
             view_count=meta.get("view_count", 0),
             like_count=meta.get("like_count", 0),
             tags=meta.get("tags", []),

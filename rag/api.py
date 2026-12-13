@@ -8,11 +8,13 @@ Security notes:
   • Every workspace_id is validated against a whitelist before touching the
     filesystem — see core/security.py. Path traversal is structurally blocked.
   • Every URL is validated as a real YouTube URL before reaching yt-dlp.
-  • Set API_KEY in .env to require an X-API-Key header on mutating endpoints.
+  • Set API_KEY in .env to require an X-API-Key header on every endpoint except
+    / and /health (which the frontend reads to learn whether a key is needed).
   • Set ALLOWED_ORIGINS in .env to lock CORS down to your frontend origin.
 """
 
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -63,7 +65,8 @@ else:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=True,
+    # Browsers reject credentials with a wildcard origin; never combine the two.
+    allow_credentials="*" not in ALLOWED_ORIGINS,
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["Content-Type", "X-API-Key"],
 )
@@ -153,10 +156,40 @@ class AddTextRequest(BaseModel):
 
 # ─── BACKGROUND PIPELINE ──────────────────────────────────────────────────────
 
-# Ordered step names, surfaced to the client so a UI can render a checklist.
-PIPELINE_STEPS = [
-    "scrape", "ingest", "index", "extract_claims", "cluster", "synthesize", "report",
-]
+# Ordered step names, surfaced to the client so a UI can render a checklist. Each
+# RAG step runs cli.cmd_<name>.
+RAG_STEPS = ["ingest", "index", "extract_claims", "cluster", "synthesize", "report"]
+PIPELINE_STEPS = ["scrape", *RAG_STEPS]
+TEXT_PIPELINE_STEPS = RAG_STEPS
+# Clips need only ingest + index, so a failure in these is logged and the add still
+# succeeds. Synthesis is also rate-limit prone.
+OPTIONAL_STEPS = {"extract_claims", "cluster", "synthesize"}
+
+
+def _run_rag_steps(job, raw_path: str, workspace_id: str) -> None:
+    """Run ingest → report for one scraped (or synthesised) raw JSON file."""
+    from argparse import Namespace
+    import cli
+
+    ns = Namespace(raw_path=raw_path, workspace_id=workspace_id)
+    for name in RAG_STEPS:
+        job.start_step(name)
+        try:
+            getattr(cli, f"cmd_{name}")(ns)
+        except Exception as e:
+            if name not in OPTIONAL_STEPS:
+                raise
+            job.log_line(f"WARNING: {name} skipped ({e}). Clips still work; rerun it later.")
+        job.finish_step()
+
+
+def _scraper_path() -> Path:
+    here = Path(__file__).resolve().parent
+    # Repo checkout: rag/../scraper. Installed package: clipcite/scraper (pyproject).
+    for p in (here.parent / "scraper" / "youtube.py", here / "scraper" / "youtube.py"):
+        if p.exists():
+            return p
+    raise RuntimeError(f"Scraper not found next to {here}")
 
 
 def _run_add_pipeline(job) -> dict[str, Any]:
@@ -167,17 +200,10 @@ def _run_add_pipeline(job) -> dict[str, Any]:
     Runs in a single worker thread, so the Qdrant writer lock, the scraper's
     fixed temp filename, and the shared embedding models are never contended.
     """
-    from argparse import Namespace
-    from cli import (cmd_cluster, cmd_extract_claims, cmd_index, cmd_ingest,
-                     cmd_report, cmd_synthesize)
-
     url = job.params["url"]
     workspace_id = job.params["workspace_id"]
     engine = job.params.get("engine", "cloud")
-
-    scraper = Path(__file__).resolve().parent.parent / "scraper" / "youtube.py"
-    if not scraper.exists():
-        raise RuntimeError(f"Scraper not found at {scraper}")
+    scraper = _scraper_path()
 
     tmp = tempfile.NamedTemporaryFile(suffix=".json", delete=False)
     tmp.close()
@@ -186,7 +212,7 @@ def _run_add_pipeline(job) -> dict[str, Any]:
         # 1. Scrape (download + transcribe) — the slow part, minutes for a long video.
         job.start_step("scrape")
         result = subprocess.run(
-            ["python3", str(scraper), url, "--engine", engine, "--output", tmp.name],
+            [sys.executable, str(scraper), url, "--engine", engine, "--output", tmp.name],
             capture_output=True, text=True, timeout=SCRAPE_TIMEOUT_SECONDS,
         )
         if result.stdout:
@@ -197,25 +223,7 @@ def _run_add_pipeline(job) -> dict[str, Any]:
 
         # 2-7. The RAG pipeline. Each cmd_* prints its own progress, which the
         # job's stdout tee captures into job.log automatically.
-        ns_ingest = Namespace(raw_path=tmp.name, workspace_id=workspace_id)
-        ns = Namespace(workspace_id=workspace_id)
-
-        for name, fn, arg, optional in [
-            ("ingest", cmd_ingest, ns_ingest, False),
-            ("index", cmd_index, ns, False),
-            ("extract_claims", cmd_extract_claims, ns, False),
-            ("cluster", cmd_cluster, ns, False),
-            ("synthesize", cmd_synthesize, ns, True),   # rate-limit prone, non-critical
-            ("report", cmd_report, ns, False),
-        ]:
-            job.start_step(name)
-            try:
-                fn(arg)
-            except Exception as e:
-                if not optional:
-                    raise
-                job.log_line(f"WARNING: {name} skipped ({e}) — retry later, the rest is intact.")
-            job.finish_step()
+        _run_rag_steps(job, tmp.name, workspace_id)
 
         ws = Path(_workspaces_dir()) / workspace_id
         return {
@@ -247,9 +255,6 @@ get_store().register("add_video", _run_add_pipeline)
 
 # ─── TEXT INGESTION PIPELINE ──────────────────────────────────────────────────
 
-TEXT_PIPELINE_STEPS = ["ingest", "index", "extract_claims", "cluster", "synthesize", "report"]
-
-
 def _run_add_text_pipeline(job) -> dict[str, Any]:
     """
     Pipeline for raw text ingestion — skips the scrape step entirely.
@@ -257,11 +262,7 @@ def _run_add_text_pipeline(job) -> dict[str, Any]:
     Creates a temporary JSON file in the format the ingestion loader expects,
     then runs the standard RAG pipeline from ingest onward.
     """
-    from argparse import Namespace
-    from cli import (cmd_cluster, cmd_extract_claims, cmd_index, cmd_ingest,
-                     cmd_report, cmd_synthesize)
-
-    text = job.params["text"]
+    text = job.params["_text"]
     workspace_id = job.params["workspace_id"]
     title = job.params.get("title", "Pasted Text")
     source_name = job.params.get("source_name", "manual_input")
@@ -292,26 +293,7 @@ def _run_add_text_pipeline(job) -> dict[str, Any]:
         json.dump(doc, tmp)
         tmp.close()
 
-        # Run pipeline steps: ingest → index → extract_claims → cluster → synthesize → report
-        ns_ingest = Namespace(raw_path=tmp.name, workspace_id=workspace_id)
-        ns = Namespace(workspace_id=workspace_id)
-
-        for name, fn, arg, optional in [
-            ("ingest", cmd_ingest, ns_ingest, False),
-            ("index", cmd_index, ns, False),
-            ("extract_claims", cmd_extract_claims, ns, False),
-            ("cluster", cmd_cluster, ns, False),
-            ("synthesize", cmd_synthesize, ns, True),
-            ("report", cmd_report, ns, False),
-        ]:
-            job.start_step(name)
-            try:
-                fn(arg)
-            except Exception as e:
-                if not optional:
-                    raise
-                job.log_line(f"WARNING: {name} skipped ({e}) — retry later, the rest is intact.")
-            job.finish_step()
+        _run_rag_steps(job, tmp.name, workspace_id)
 
         ws = Path(_workspaces_dir()) / workspace_id
         return {
@@ -325,6 +307,9 @@ def _run_add_text_pipeline(job) -> dict[str, Any]:
     finally:
         if os.path.exists(tmp.name):
             os.unlink(tmp.name)
+        # Free up to 500 KB per finished job. Rebind rather than pop: API threads may be
+        # iterating the old dict right now.
+        job.params = {k: v for k, v in job.params.items() if k != "_text"}
         try:
             from retrieval.vector_store import close_client_for_thread
             close_client_for_thread()
@@ -333,6 +318,24 @@ def _run_add_text_pipeline(job) -> dict[str, Any]:
 
 
 get_store().register("add_text", _run_add_text_pipeline)
+
+
+def _submit_text(text: str, workspace_id: str, title: str, source_name: str) -> dict[str, Any]:
+    store = get_store()
+    job = store.submit(
+        kind="add_text",
+        # "_text" is kept out of jobs.json and GET /jobs (see Job.to_dict).
+        params={"_text": text, "workspace_id": workspace_id,
+                "title": title, "source_name": source_name},
+        steps=TEXT_PIPELINE_STEPS,
+    )
+    return {
+        "job_id": job.id,
+        "status": job.status,
+        "workspace_id": workspace_id,
+        "queue_position": store.queue_depth(),
+        "poll": f"/jobs/{job.id}",
+    }
 
 
 # ─── ENDPOINTS ─────────────────────────────────────────────────────────────────
@@ -351,7 +354,7 @@ def health():
     }
 
 
-@app.get("/workspaces")
+@app.get("/workspaces", dependencies=[Depends(require_api_key)])
 def list_workspaces():
     """List all research workspaces."""
     ws_dir = Path(_workspaces_dir())
@@ -371,7 +374,7 @@ def list_workspaces():
     return {"workspaces": workspaces}
 
 
-@app.get("/workspaces/{workspace_id}")
+@app.get("/workspaces/{workspace_id}", dependencies=[Depends(require_api_key)])
 def workspace_detail(workspace_id: str):
     """Detailed workspace info: videos, claim counts, themes."""
     ws = _checked_workspace_dir(workspace_id)
@@ -465,32 +468,17 @@ def add_text(req: AddTextRequest):
     except ValueError as e:
         raise HTTPException(400, str(e))
 
-    store = get_store()
-    job = store.submit(
-        kind="add_text",
-        params={
-            "text": req.text,
-            "workspace_id": workspace_id,
-            "title": req.title,
-            "source_name": req.source_name,
-        },
-        steps=TEXT_PIPELINE_STEPS,
-    )
-    return {
-        "job_id": job.id,
-        "status": job.status,
-        "workspace_id": workspace_id,
-        "queue_position": store.queue_depth(),
-        "poll": f"/jobs/{job.id}",
-    }
+    return _submit_text(req.text, workspace_id, req.title, req.source_name)
 
 
 ALLOWED_DOC_EXTENSIONS = {".txt", ".md", ".pdf"}
 MAX_UPLOAD_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
+# Plain def: FastAPI runs it in a thread pool, so reading and PDF parsing never block
+# the event loop that serves every other request.
 @app.post("/upload-doc", status_code=202, dependencies=[Depends(require_api_key)])
-async def upload_doc(
+def upload_doc(
     file: UploadFile = File(...),
     workspace_id: str = Form(...),
     title: str = Form(default=""),
@@ -516,30 +504,30 @@ async def upload_doc(
             400, f"Unsupported file type '{ext}'. Allowed: {', '.join(sorted(ALLOWED_DOC_EXTENSIONS))}"
         )
 
-    # Read file content
-    content_bytes = await file.read()
+    too_large = f"File too large. Maximum size is {MAX_UPLOAD_SIZE // (1024*1024)} MB"
+    if file.size is not None and file.size > MAX_UPLOAD_SIZE:
+        raise HTTPException(400, too_large)
+    content_bytes = file.file.read(MAX_UPLOAD_SIZE + 1)
     if len(content_bytes) > MAX_UPLOAD_SIZE:
-        raise HTTPException(400, f"File too large. Maximum size is {MAX_UPLOAD_SIZE // (1024*1024)} MB")
+        raise HTTPException(400, too_large)
     if len(content_bytes) == 0:
         raise HTTPException(400, "File is empty")
 
-    # Extract text
-    if ext in (".txt", ".md"):
+    if ext == ".pdf":
+        from pypdf import PdfReader
+        try:
+            pages = PdfReader(io.BytesIO(content_bytes)).pages
+            text = "\n".join(page.extract_text() or "" for page in pages)
+        except Exception as e:
+            raise HTTPException(400, f"Could not read PDF: {e}")
+        if not text.strip():
+            raise HTTPException(400, "This PDF has no extractable text (it is probably scanned "
+                                     "images). Run OCR on it first, or paste the text instead.")
+    else:
         try:
             text = content_bytes.decode("utf-8")
         except UnicodeDecodeError:
-            try:
-                text = content_bytes.decode("latin-1")
-            except UnicodeDecodeError:
-                raise HTTPException(400, "Could not decode file as text (UTF-8 or Latin-1)")
-    elif ext == ".pdf":
-        # Attempt basic text extraction from PDF
-        try:
-            text = content_bytes.decode("utf-8", errors="ignore")
-        except Exception:
-            raise HTTPException(400, "Could not extract text from PDF")
-        # Strip out binary noise — keep only printable content
-        text = "".join(ch for ch in text if ch.isprintable() or ch in "\n\r\t")
+            text = content_bytes.decode("latin-1")   # never fails: every byte maps
 
     if not text or len(text.strip()) < 10:
         raise HTTPException(400, "Extracted text is too short (minimum 10 characters)")
@@ -550,30 +538,12 @@ async def upload_doc(
     doc_title = title if title else Path(file.filename).stem
     doc_source = source_name if source_name else "file_upload"
 
-    store = get_store()
-    job = store.submit(
-        kind="add_text",
-        params={
-            "text": text,
-            "workspace_id": workspace_id,
-            "title": doc_title,
-            "source_name": doc_source,
-        },
-        steps=TEXT_PIPELINE_STEPS,
-    )
-    return {
-        "job_id": job.id,
-        "status": job.status,
-        "workspace_id": workspace_id,
-        "filename": file.filename,
-        "queue_position": store.queue_depth(),
-        "poll": f"/jobs/{job.id}",
-    }
+    return {**_submit_text(text, workspace_id, doc_title, doc_source), "filename": file.filename}
 
 
 # ─── JOB ENDPOINTS ─────────────────────────────────────────────────────────────
 
-@app.get("/jobs")
+@app.get("/jobs", dependencies=[Depends(require_api_key)])
 def list_jobs(status: str | None = None, limit: int = 50):
     """List recent jobs, newest first. Optionally filter by status."""
     store = get_store()
@@ -584,7 +554,7 @@ def list_jobs(status: str | None = None, limit: int = 50):
     }
 
 
-@app.get("/jobs/{job_id}")
+@app.get("/jobs/{job_id}", dependencies=[Depends(require_api_key)])
 def get_job(job_id: str, full_log: bool = False):
     """
     Status, progress, and log for a single job.
@@ -608,11 +578,15 @@ def cancel_job(job_id: str):
     step boundary (an in-flight LLM call cannot be interrupted).
     """
     store = get_store()
-    if store.get(job_id) is None:
+    job = store.get(job_id)
+    if job is None:
         raise HTTPException(404, f"Job '{job_id}' not found")
     if not store.cancel(job_id):
         raise HTTPException(409, "Job already finished — nothing to cancel")
-    return {"status": "cancelling", "job_id": job_id}
+    # A queued job is cancelled now; a running one only stops at its next step and
+    # may still finish, so the client must poll for the outcome.
+    status = job.status
+    return {"status": "cancelling" if status == "running" else status, "job_id": job_id}
 
 
 @app.post("/chat", response_model=ChatResponse, dependencies=[Depends(require_api_key)])
@@ -658,7 +632,7 @@ def clips(req: ClipsRequest):
     return find_clips(question, workspace_id=req.workspace_id)
 
 
-@app.get("/report/{workspace_id}")
+@app.get("/report/{workspace_id}", dependencies=[Depends(require_api_key)])
 def get_report(workspace_id: str):
     """Return the generated research brief as Markdown."""
     ws = _checked_workspace_dir(workspace_id)
@@ -668,14 +642,14 @@ def get_report(workspace_id: str):
     return {"workspace_id": workspace_id, "markdown": path.read_text(encoding="utf-8")}
 
 
-@app.get("/themes/{workspace_id}")
+@app.get("/themes/{workspace_id}", dependencies=[Depends(require_api_key)])
 def get_themes(workspace_id: str):
     """Return cross-source themes as JSON."""
     ws = _checked_workspace_dir(workspace_id)
     return {"workspace_id": workspace_id, "themes": _read_json(ws / "cross_source_themes.json", [])}
 
 
-@app.get("/claims/{workspace_id}")
+@app.get("/claims/{workspace_id}", dependencies=[Depends(require_api_key)])
 def get_claims(workspace_id: str, limit: int = 200, offset: int = 0):
     """Return validated claims for a workspace (paginated)."""
     ws = _checked_workspace_dir(workspace_id)
@@ -696,7 +670,7 @@ def get_claims(workspace_id: str, limit: int = 200, offset: int = 0):
     }
 
 
-@app.get("/messages/{workspace_id}")
+@app.get("/messages/{workspace_id}", dependencies=[Depends(require_api_key)])
 def get_messages(workspace_id: str):
     """Return the persisted conversation for a chat (workspace)."""
     ws = _checked_workspace_dir(workspace_id)
@@ -710,6 +684,11 @@ def delete_workspace_endpoint(workspace_id: str):
 
     ws = _checked_workspace_dir(workspace_id)
 
+    jobs_removed = get_store().remove_for_workspace(workspace_id)
+    if jobs_removed is None:
+        raise HTTPException(409, "A job is running for this workspace. Cancel it or wait "
+                                 "for it to finish, then delete.")
+
     try:
         from retrieval.vector_store import delete_workspace
         removed = delete_workspace(workspace_id)
@@ -718,5 +697,4 @@ def delete_workspace_endpoint(workspace_id: str):
         raise HTTPException(500, f"Vector cleanup failed, workspace not deleted: {e}")
 
     shutil.rmtree(ws)
-    jobs_removed = get_store().remove_for_workspace(workspace_id)
     return {"status": "deleted", "workspace_id": workspace_id, "vectors_removed": removed, "jobs_removed": jobs_removed}

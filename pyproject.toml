@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "answergate"
+name = "clipcite"
 version = "0.1.0"
 description = "Ask a question across many YouTube videos and get the exact timestamped clips that answer it — or nothing, when nothing does. Fully local option, no API key, no source limits."
 readme = "README.md"
@@ -26,7 +26,7 @@ classifiers = [
     "Topic :: Text Processing :: Indexing",
 ]
 
-# Kept deliberately light. The heavy ML stack is an extra so `pip install answergate`
+# Kept deliberately light. The heavy ML stack is an extra so `pip install clipcite`
 # does not pull ~2GB of torch on someone who only wants to look at the CLI.
 dependencies = [
     "google-genai>=0.3.0",
@@ -45,41 +45,45 @@ full = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.30.0",
     "python-multipart>=0.0.9",
+    "pypdf>=4",
     "rich>=13.0.0",
 ]
 dev = ["pytest>=8.3.0", "httpx>=0.27.0"]
 
 [project.urls]
-Homepage = "https://github.com/KartikeySepta/answergate"
-Demo = "https://kartikeysepta.github.io/answergate/demo/"
-Issues = "https://github.com/KartikeySepta/answergate/issues"
+Homepage = "https://github.com/KartikeySepta/clipcite"
+Demo = "https://kartikeysepta.github.io/clipcite/demo/"
+Issues = "https://github.com/KartikeySepta/clipcite/issues"
 
 [project.scripts]
-answergate = "answergate.__main__:main"
+clipcite = "clipcite.__main__:main"
 
 [tool.setuptools]
-# rag/ ships as the `answergate` package. Its modules still import each other as
+# rag/ ships as the `clipcite` package. Its modules still import each other as
 # top-level names (`from core.config import ...`) via the sys.path shim they already
 # use, so nothing needed rewriting to make this installable.
 #
-# The consequence, stated plainly: importing `answergate` puts its subfolders on
+# The consequence, stated plainly: importing `clipcite` puts its subfolders on
 # sys.path for that process. That is fine for a CLI, which owns its process. It is NOT
-# a stable library API — do not `import answergate.core` from your own application yet.
-package-dir = { answergate = "rag" }
-# Listed explicitly rather than auto-discovered: with package-dir remapping rag -> answergate,
+# a stable library API — do not `import clipcite.core` from your own application yet.
+# scraper/ ships inside it as clipcite.scraper, so an installed `clipcite add` can run
+# clipcite/scraper/youtube.py (the API looks there when ../scraper does not exist).
+package-dir = { clipcite = "rag", "clipcite.scraper" = "scraper" }
+# Listed explicitly rather than auto-discovered: with package-dir remapping rag -> clipcite,
 # `find` resolves the subfolders as top-level names (core, retrieval, ...) and produced an
 # empty wheel. Tests are excluded from the distribution on purpose.
 packages = [
-    "answergate",
-    "answergate.core",
-    "answergate.retrieval",
-    "answergate.chat",
-    "answergate.ingestion",
-    "answergate.knowledge",
-    "answergate.evals",
+    "clipcite",
+    "clipcite.core",
+    "clipcite.retrieval",
+    "clipcite.chat",
+    "clipcite.ingestion",
+    "clipcite.knowledge",
+    "clipcite.evals",
+    "clipcite.scraper",
 ]
 
 
 
 [tool.setuptools.package-data]
-answergate = ["evals/*.json"]
+clipcite = ["evals/*.json"]

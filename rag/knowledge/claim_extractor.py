@@ -75,6 +75,10 @@ def parse_and_validate_claims(raw_json_text: str, valid_chunk_ids: set[str], vid
     """
     Parse Gemini's JSON response and validate every claim's evidence.
     Returns (accepted_claims, rejected_claims_with_reasons).
+    Raises ValueError if the reply is not a JSON array at all.
+
+    `valid_chunk_ids` must be the ids of the chunks sent in THIS prompt, not the whole
+    corpus: an off-by-one id that names another real chunk is still a wrong citation.
 
     `start_index` is the GLOBAL claim counter — pass in how many claims have already
     been accepted across all previous batches, so claim_ids stay unique across the
@@ -95,17 +99,24 @@ def parse_and_validate_claims(raw_json_text: str, valid_chunk_ids: set[str], vid
             cleaned = cleaned[4:]
     cleaned = cleaned.strip()
 
-    try:
-        raw_claims = json.loads(cleaned)
-    except json.JSONDecodeError as e:
-        rejected.append({"reason": f"invalid JSON from model: {e}", "raw": raw_json_text[:200]})
-        return accepted, rejected
+    # An unparseable reply raises ValueError (JSONDecodeError is one): the caller must not
+    # mistake "no answer" for "this chunk has no claims" and cache it that way.
+    raw_claims = json.loads(cleaned)
+    if not isinstance(raw_claims, list):
+        raise ValueError(f"expected a JSON array, got {type(raw_claims).__name__}")
 
     for raw_claim in raw_claims:
-        claim_text = raw_claim.get("claim", "")
+        if not isinstance(raw_claim, dict):
+            rejected.append({"reason": "claim is not a JSON object", "claim": str(raw_claim)[:200]})
+            continue
+        claim_text = str(raw_claim.get("claim") or "").strip()
         claim_type = raw_claim.get("claim_type", "")
         stance = raw_claim.get("stance", "")
         raw_evidence = raw_claim.get("evidence", [])
+
+        if not claim_text:
+            rejected.append({"reason": "empty claim text", "claim": claim_text})
+            continue
 
         # --- Validation 1: claim_type and stance must be from the allowed set ---
         if claim_type not in VALID_CLAIM_TYPES:
@@ -116,18 +127,18 @@ def parse_and_validate_claims(raw_json_text: str, valid_chunk_ids: set[str], vid
             continue
 
         # --- Validation 2: must have at least one evidence reference ---
-        if not raw_evidence:
+        if not raw_evidence or not isinstance(raw_evidence, list):
             rejected.append({"reason": "no evidence provided", "claim": claim_text})
             continue
 
-        # --- Validation 3 (THE CRITICAL ONE): every chunk_id must actually exist ---
+        # --- Validation 3 (THE CRITICAL ONE): every chunk_id must be one we sent ---
         evidence_refs = []
         claim_is_valid = True
         for ev in raw_evidence:
-            chunk_id = ev.get("chunk_id", "")
+            chunk_id = ev.get("chunk_id", "") if isinstance(ev, dict) else ""
             if chunk_id not in valid_chunk_ids:
                 rejected.append({
-                    "reason": f"evidence references chunk_id '{chunk_id}' which DOES NOT EXIST — hallucinated or invalid",
+                    "reason": f"evidence references chunk_id '{chunk_id}' which was not in this batch — hallucinated or invalid",
                     "claim": claim_text,
                 })
                 claim_is_valid = False
@@ -174,10 +185,12 @@ def extract_claims_for_chunks(
     deterministically from the source chunk (`{chunk_id}_claim{j}`) so cached claims keep
     stable ids across runs instead of shifting with an LLM-dependent global counter.
 
+    `cache` is updated IN PLACE after every batch, so a caller that saves it in a `finally`
+    keeps the batches that succeeded before an LLM error.
+
     Returns: (claims_as_dicts_for_current_corpus, rejections, updated_cache, stats)
     """
-    cache = dict(cache or {})
-    valid_chunk_ids = {c.chunk_id for c in chunks}
+    cache = {} if cache is None else cache
     chid2hash = {c.chunk_id: c.content_hash for c in chunks}
 
     # Only chunks whose content we haven't extracted before need a Gemini call.
@@ -190,33 +203,37 @@ def extract_claims_for_chunks(
 
     all_rejections = []
     gemini_calls = 0
+    failed_batches = 0
     new_by_hash: "defaultdict[str, list[Claim]]" = defaultdict(list)
 
     for video_id, vchunks in by_video.items():
         for i in range(0, len(vchunks), batch_size):
             batch = vchunks[i:i + batch_size]
-            prompt = build_claim_prompt(batch)
-            raw_response = call_gemini(prompt)
+            raw_response = call_gemini(build_claim_prompt(batch))
             gemini_calls += 1
-            # video_id is now guaranteed correct for every chunk in the batch.
-            claims, rejections = parse_and_validate_claims(raw_response, valid_chunk_ids, video_id, start_index=0)
+            try:
+                claims, rejections = parse_and_validate_claims(
+                    raw_response, {c.chunk_id for c in batch}, video_id)
+            except ValueError as e:
+                failed_batches += 1
+                all_rejections.append({
+                    "reason": f"unparseable model reply ({e}); {len(batch)} chunk(s) left uncached, "
+                              f"re-run to retry",
+                    "raw": raw_response[:200],
+                })
+                continue
             all_rejections.extend(rejections)
             for claim in claims:
-                src_chunk_id = claim.evidence[0].chunk_id
-                h = chid2hash.get(src_chunk_id)
-                if h is None:
-                    continue  # evidence chunk not in corpus map (shouldn't happen; already validated in-set)
-                new_by_hash[h].append(claim)
+                new_by_hash[chid2hash[claim.evidence[0].chunk_id]].append(claim)
 
-    # Assign deterministic, cache-stable claim_ids per source chunk, then store in the cache.
-    for h, claim_list in new_by_hash.items():
-        for j, claim in enumerate(claim_list):
-            claim.claim_id = f"{claim.evidence[0].chunk_id}_claim{j}"
-        cache[h] = [asdict(c) for c in claim_list]
-
-    # Record chunks that produced ZERO claims too, so we don't re-call Gemini for them next run.
-    for c in to_process:
-        cache.setdefault(c.content_hash, [])
+            # Cache this batch now (the caller's dict, in place) so an exception in a later
+            # batch does not throw away calls already paid for. A chunk with zero claims is
+            # cached as [] so it is not re-sent.
+            for c in batch:
+                claim_list = new_by_hash[c.content_hash]
+                for j, claim in enumerate(claim_list):
+                    claim.claim_id = f"{claim.evidence[0].chunk_id}_claim{j}"
+                cache[c.content_hash] = [asdict(x) for x in claim_list]
 
     # Assemble the current corpus's claims in corpus order, entirely from the cache.
     final_claims = []
@@ -228,6 +245,7 @@ def extract_claims_for_chunks(
         "cached_chunks": len(chunks) - len(to_process),
         "new_chunks": len(to_process),
         "gemini_calls": gemini_calls,
+        "failed_batches": failed_batches,
         "new_claims": sum(len(v) for v in new_by_hash.values()),
         "total_claims": len(final_claims),
     }

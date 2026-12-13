@@ -18,7 +18,8 @@ from urllib.parse import urlparse, parse_qs
 
 # Whitelist: letters, digits, underscore, hyphen. No dots, no slashes, no spaces.
 # This makes path traversal structurally impossible rather than relying on a blocklist.
-_WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# \Z, not $: "$" also matches before a trailing newline, which let "id\n" through.
+_WORKSPACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
 
 def validate_workspace_id(workspace_id: str) -> str:
@@ -66,7 +67,8 @@ _ALLOWED_HOSTS = {
 }
 
 # YouTube video ids are exactly 11 chars of [A-Za-z0-9_-]
-_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+# \Z, not $: "$" also matches before a trailing newline, which let "id\n" through.
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}\Z")
 
 
 def validate_youtube_url(url: str) -> str:

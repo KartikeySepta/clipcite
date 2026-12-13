@@ -247,7 +247,7 @@ def test_jobs_run_one_at_a_time(store):
         return {}
 
     store.register("demo", handler)
-    jobs = [store.submit("demo", {}, ["only"]) for _ in range(5)]
+    jobs = [store.submit("demo", {"i": i}, ["only"]) for i in range(5)]
 
     assert _wait_for(lambda: all(j.status == DONE for j in jobs), timeout=10)
     assert max(concurrent) == 1, f"jobs overlapped: peak concurrency {max(concurrent)}"
@@ -332,7 +332,7 @@ def test_unknown_kind_rejected(store):
 
 def test_list_and_filter(store):
     store.register("demo", lambda job: {})
-    jobs = [store.submit("demo", {}, ["only"]) for _ in range(3)]
+    jobs = [store.submit("demo", {"i": i}, ["only"]) for i in range(3)]
     assert _wait_for(lambda: all(j.status == DONE for j in jobs))
 
     assert len(store.list()) == 3

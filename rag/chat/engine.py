@@ -27,13 +27,17 @@ from retrieval.hybrid import hybrid_search
 from retrieval.reranker import rerank
 from retrieval.context import assemble_context
 
-# Match citation brackets that mention Source(s), including grouped/shorthand forms the
-# model actually produces: "[Source 1]", "[Source 1, 2, 4]", "[Source 1 and Source 3]".
-# Inside such a bracket we extract EVERY number — an earlier version matched only a digit
+# Match citation brackets (or parentheses) that mention Source(s), in any case, including
+# grouped/shorthand forms the model actually produces: "[Source 1]", "[Source 1, 2, 4]",
+# "[Source 1 and Source 3]", "[source 7]", "(Source 7)".
+# Inside one we extract EVERY standalone number — an earlier version matched only a digit
 # directly after the word "Source", so shorthand continuations like the 2 and 4 in
 # "[Source 1, 2, 4]" were silently dropped (counted as neither valid nor invalid).
-CITATION_BRACKET_PATTERN = re.compile(r"\[([^\[\]]*?Source[^\[\]]*?)\]")
-SOURCE_NUMBER_PATTERN = re.compile(r"\d+")
+# Timestamps are removed first, so "[Source 1, ~2:03]" cites Source 1, not Sources 2 and 3.
+CITATION_BRACKET_PATTERN = re.compile(r"[\[(]([^\[\]()]*?\bsources?\b[^\[\]()]*?)[\])]",
+                                      re.IGNORECASE)
+TIMESTAMP_PATTERN = re.compile(r"\d+(?:[:.]\d+)+")
+SOURCE_NUMBER_PATTERN = re.compile(r"\b\d+\b")
 
 
 def build_grounded_prompt(question: str, context_text: str, recent_history: list[dict] = None) -> str:
@@ -116,8 +120,8 @@ def verify_citations(answer_text: str, source_map: dict) -> dict:
     """
     cited_labels = set()
     for bracket_contents in CITATION_BRACKET_PATTERN.findall(answer_text):
-        for n in SOURCE_NUMBER_PATTERN.findall(bracket_contents):
-            cited_labels.add(f"Source {n}")
+        for n in SOURCE_NUMBER_PATTERN.findall(TIMESTAMP_PATTERN.sub(" ", bracket_contents)):
+            cited_labels.add(f"Source {int(n)}")
 
     valid_citations = cited_labels & source_map.keys()
     invalid_citations = cited_labels - source_map.keys()
@@ -167,7 +171,8 @@ def ask(question: str, workspace_id: str, recent_history: list[dict] = None, mod
     # sources); assist mode is NOT — it may use the model's own knowledge, so its [Source N]
     # tags are the model's own attributions and are NOT a guarantee. Make that explicit to
     # every caller (CLI + API) rather than letting an assist answer look verified.
-    verified = (mode == "grounded") and citation_check["all_valid"]
+    # An answer that cites nothing has had nothing checked, so it is not verified either.
+    verified = (mode == "grounded") and citation_check["all_valid"] and citation_check["cited_count"] > 0
     caveat = (
         None if mode == "grounded"
         else "assist mode — answer may include the model's own knowledge; [Source N] tags "
